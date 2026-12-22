@@ -15,6 +15,20 @@ import { isNative, KAKAO_NATIVE_REDIRECT_BRIDGE } from '../platform';
 
 const googleProvider = new GoogleAuthProvider();
 
+// 기본은 Credential Manager(구글 권장 방식). 다만 기기에 구글 계정이 하나도 없으면 시트조차 띄우지 않고
+// "No credentials available" 로 바로 실패해, 사용자는 에러 창만 보고 막힌다.
+// 그때만 기존 계정 선택 화면으로 한 번 더 시도한다 — 이 화면은 계정이 없어도 바로 추가할 수 있다.
+// 기존 방식은 구글이 더 이상 권장하지 않아 기본으로는 쓰지 않는다.
+async function signInWithGoogleNative() {
+  try {
+    return await FirebaseAuthentication.signInWithGoogle();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!/no credentials available/i.test(msg)) throw err;
+    return FirebaseAuthentication.signInWithGoogle({ useCredentialManager: false });
+  }
+}
+
 export async function signInWithGoogle(): Promise<FirebaseUser> {
   if (!auth) throw new Error('Firebase Auth가 설정되지 않았습니다.');
   if (isNative()) {
@@ -23,12 +37,13 @@ export async function signInWithGoogle(): Promise<FirebaseUser> {
     // Firebase JS SDK 에 credential 로 직접 로그인한다.
     let credential;
     try {
-      ({ credential } = await FirebaseAuthentication.signInWithGoogle());
+      ({ credential } = await signInWithGoogleNative());
     } catch (err) {
       // 사용자가 계정 선택 시트를 닫은 경우 — 웹 popup-closed 와 동일 코드로 매핑해
       // LoginPage 가 조용히 무시(모달 없이)하도록 한다.
+      // 기존 계정 선택 화면을 닫으면 메시지에 cancel 대신 상태 코드 12501(SIGN_IN_CANCELLED)이 온다.
       const msg = err instanceof Error ? err.message : String(err);
-      if (/cancel/i.test(msg)) {
+      if (/cancel|^12501\b/i.test(msg)) {
         throw Object.assign(new Error(msg), { code: 'auth/popup-closed-by-user' });
       }
       throw err;
