@@ -3,7 +3,10 @@ import { functions } from './config';
 import { useUserStore } from '@/store/useUserStore';
 import { useTankStore } from '@/store/useTankStore';
 import { syncServerClock } from '@/services/clock';
-import { User, Tank, EggTier, Fish, FishGrowthStage, TankDecoration, DecorationPreset, TankEnvironment } from '@/types';
+import {
+  User, Tank, EggTier, Fish, FishGrowthStage, TankDecoration, DecorationPreset, TankEnvironment,
+  FriendProfile, FriendsOverview,
+} from '@/types';
 
 /**
  * 모든 경제 연산은 서버(Cloud Functions)에서 실행된다.
@@ -242,6 +245,28 @@ export async function syncTutorialStep(step: number): Promise<void> {
   if (!functions) throw new FunctionsUnavailableError();
   await httpsCallable<{ step: number }, { ok: boolean }>(functions, 'setTutorialStep')({ step });
 }
+
+// ─── 친구 ───────────────────────────────────────────────────────────────────
+// 응답에 내 user/tank 가 없으므로 call 헬퍼(권위 상태 반영)를 쓰지 않는다.
+// 서버 시각 동기화만 같이 해 둔다 — "n시간 전 접속" 계산이 기기 시계에 흔들리지 않게.
+
+function callSocial<TData, TResult>(name: string) {
+  return async (data?: TData): Promise<TResult> => {
+    if (!functions) throw new FunctionsUnavailableError();
+    const res = await httpsCallable<TData, TResult & { serverTime?: number }>(functions, name)(data as TData);
+    if (typeof res.data.serverTime === 'number') syncServerClock(res.data.serverTime);
+    return res.data;
+  };
+}
+
+export const getFriends = callSocial<void, FriendsOverview>('getFriends');
+export const sendFriendRequest = callSocial<
+  { code: string },
+  { status: 'pending' | 'accepted'; friend: FriendProfile }
+>('sendFriendRequest');
+export const acceptFriendRequest = callSocial<{ uid: string }, { ok: boolean }>('acceptFriendRequest');
+/** 친구 삭제 · 받은 요청 거절 · 보낸 요청 취소 */
+export const removeFriend = callSocial<{ uid: string }, { ok: boolean }>('removeFriend');
 
 // ─── 회원 탈퇴 ─────────────────────────────────────────────────────────────
 // 서버에서 user 문서 + 소유 tanks + Auth 계정까지 영구 삭제한다.

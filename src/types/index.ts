@@ -121,6 +121,32 @@ export interface User {
   claimedCompendiumMilestones2?: number[];
   /** 광고 보상 일일 카운터: type → { YYYYMMDD: 사용횟수 }. 남은 횟수 표시에 사용. */
   adWatchCounters?: Record<string, Record<string, number>>;
+  /** 친구 코드(8자리). 처음 친구 탭을 열 때 서버가 발급한다 */
+  friendCode?: string;
+}
+
+// ==================== Friends ====================
+
+/** 친구 목록·요청에 보이는 상대 정보 — 서버가 공개 필드만 골라 보낸다 */
+export interface FriendProfile {
+  uid: string;
+  displayName: string;
+  photoURL: string | null;
+  level: number;
+  /** 마지막으로 앱을 연 시각(ms). 0 이면 알 수 없음 */
+  lastActiveAt: number;
+  speciesCount: number;
+  /** 친구가 된 시각, 요청이면 요청한 시각(ms) */
+  since: number;
+}
+
+export interface FriendsOverview {
+  friendCode: string;
+  friends: FriendProfile[];
+  /** 나에게 온 요청 */
+  incoming: FriendProfile[];
+  /** 내가 보낸 요청 */
+  outgoing: FriendProfile[];
 }
 
 // ==================== Shop ====================

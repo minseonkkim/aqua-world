@@ -10,6 +10,7 @@ const { onSchedule } = require("firebase-functions/v2/scheduler");
 const { setGlobalOptions } = require("firebase-functions/v2");
 const { defineSecret } = require("firebase-functions/params");
 const logger = require("firebase-functions/logger");
+const crypto = require("crypto");
 
 // 카카오 REST API 키 — `firebase functions:secrets:set KAKAO_REST_API_KEY` 로 주입.
 // 에뮬레이터에서는 functions/.env.local 의 KAKAO_REST_API_KEY 값을 사용한다.
@@ -1228,6 +1229,210 @@ exports.kakaoSignIn = onCall(
   const customToken = await admin.auth().createCustomToken(uid, claims);
 
   return { customToken, uid };
+});
+
+// ─── 친구 ────────────────────────────────────────────────────────────────────
+// 관계는 friendships/{작은uid_큰uid} 문서 하나로 표현한다. 어느 쪽에서 봐도 같은 id 라
+// 중복 요청·맞요청·동시 수락이 한 문서로 수렴하고, 목록은 users array-contains 단일 필드
+// 질의로 끝난다(복합 인덱스 불필요).
+// status: "pending"(requestedBy 가 보낸 요청) → "accepted". 거절·취소·삭제는 문서를 지운다.
+// 모든 읽기/쓰기는 함수만 한다(규칙에서 클라 접근 차단) — 상대 정보도 공개 필드만 골라 돌려준다.
+
+// 친구 + 주고받은 요청 합계 상한. 코드를 긁어모아 요청을 뿌리는 스팸을 막는 용도.
+const FRIEND_MAX_COUNT = 100;
+const FRIEND_CODE_LENGTH = 8;
+// 헷갈리는 글자(0·O, 1·I·L)를 뺐다 — 말로 불러 주거나 손으로 옮겨 적어도 틀리지 않게.
+const FRIEND_CODE_ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ";
+const FRIEND_CODE_RE = new RegExp(`^[${FRIEND_CODE_ALPHABET}]{${FRIEND_CODE_LENGTH}}$`);
+// Firestore create() 가 이미 있는 문서에서 던지는 gRPC ALREADY_EXISTS
+const GRPC_ALREADY_EXISTS = 6;
+
+const friendshipId = (a, b) => (a < b ? `${a}_${b}` : `${b}_${a}`);
+const friendshipRef = (a, b) => db.doc(`friendships/${friendshipId(a, b)}`);
+const friendCodeRef = (code) => db.doc(`friendCodes/${code}`);
+
+function randomFriendCode() {
+  let code = "";
+  for (let i = 0; i < FRIEND_CODE_LENGTH; i++) {
+    code += FRIEND_CODE_ALPHABET[crypto.randomInt(FRIEND_CODE_ALPHABET.length)];
+  }
+  return code;
+}
+
+/** 입력 코드 정규화(대문자, 공백·하이픈 제거). 형식이 틀리면 null. */
+function normalizeFriendCode(input) {
+  if (typeof input !== "string") return null;
+  const code = input.toUpperCase().replace(/[\s-]/g, "");
+  return FRIEND_CODE_RE.test(code) ? code : null;
+}
+
+/**
+ * 유저의 친구 코드를 돌려준다. 없으면 발급한다(기존 유저 호환 — 가입 시점이 아니라 처음
+ * 친구 탭을 열 때 만든다).
+ */
+async function ensureFriendCode(uid) {
+  const snap = await userRef(uid).get();
+  if (!snap.exists) throw new HttpsError("not-found", "유저 없음");
+  if (snap.data().friendCode) return snap.data().friendCode;
+
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const code = randomFriendCode();
+    try {
+      // create() 는 같은 코드가 이미 있으면 실패한다 — 다른 유저와의 충돌을 원자적으로 거른다.
+      await friendCodeRef(code).create({ uid, createdAt: Date.now() });
+    } catch (err) {
+      if (err && err.code === GRPC_ALREADY_EXISTS) continue;
+      throw err;
+    }
+    // 친구 탭을 두 기기에서 동시에 열면 코드가 둘 생길 수 있다. user 에는 먼저 기록된 하나만
+    // 남기고, 진 쪽 코드는 지워 아무도 못 쓰는 코드가 남지 않게 한다.
+    const winner = await db.runTransaction(async (tx) => {
+      const uSnap = await tx.get(userRef(uid));
+      const current = uSnap.exists ? uSnap.data().friendCode : null;
+      if (current) return current;
+      tx.set(userRef(uid), { friendCode: code }, { merge: true });
+      return code;
+    });
+    if (winner !== code) await friendCodeRef(code).delete();
+    return winner;
+  }
+  throw new HttpsError("unavailable", "친구 코드를 만들지 못했어요. 다시 시도해주세요.");
+}
+
+/** 친구 목록·요청에 보여 줄 공개 필드만 고른다. 이메일·재화·토큰 등은 절대 내보내지 않는다. */
+function publicProfile(uid, user) {
+  return {
+    uid,
+    displayName: user.displayName || "AquaWorld 유저",
+    photoURL: user.photoURL || null,
+    level: user.level || 1,
+    lastActiveAt: user.lastActiveAt || 0,
+    speciesCount: (user.collectedSpecies || []).length,
+  };
+}
+
+/** uid 가 들어간 friendships 문서 수(친구 + 주고받은 요청). 트랜잭션 밖에서 센다. */
+async function countFriendships(uid) {
+  const agg = await db.collection("friendships").where("users", "array-contains", uid).count().get();
+  return agg.data().count;
+}
+
+/** 내 친구 코드 + 친구 목록 + 받은/보낸 요청 */
+exports.getFriends = onCall(async (request) => {
+  const uid = requireAuth(request);
+  const friendCode = await ensureFriendCode(uid);
+
+  const snap = await db.collection("friendships").where("users", "array-contains", uid).get();
+  const rows = snap.docs.map((d) => d.data());
+  const otherIds = [...new Set(rows.map((r) => r.users.find((u) => u !== uid)).filter(Boolean))];
+
+  const profiles = new Map();
+  if (otherIds.length > 0) {
+    const userSnaps = await db.getAll(...otherIds.map((id) => userRef(id)));
+    userSnaps.forEach((s) => {
+      if (s.exists) profiles.set(s.id, publicProfile(s.id, s.data()));
+    });
+  }
+
+  const friends = [];
+  const incoming = [];
+  const outgoing = [];
+  for (const r of rows) {
+    const other = r.users.find((u) => u !== uid);
+    const profile = profiles.get(other);
+    // 상대 문서가 없으면(탈퇴 정리 전 등) 눌러도 아무것도 못 하는 항목이라 숨긴다.
+    if (!profile) continue;
+    if (r.status === "accepted") friends.push({ ...profile, since: r.acceptedAt || r.createdAt });
+    else if (r.requestedBy === uid) outgoing.push({ ...profile, since: r.createdAt });
+    else incoming.push({ ...profile, since: r.createdAt });
+  }
+  // 친구는 최근 접속 순(방금 들어온 친구부터 들르게), 요청은 최신 순
+  friends.sort((a, b) => b.lastActiveAt - a.lastActiveAt);
+  incoming.sort((a, b) => b.since - a.since);
+  outgoing.sort((a, b) => b.since - a.since);
+
+  return { friendCode, friends, incoming, outgoing, serverTime: Date.now() };
+});
+
+/** 친구 코드로 요청 보내기. 상대가 이미 나에게 요청을 보낸 상태면 바로 친구가 된다. */
+exports.sendFriendRequest = onCall(async (request) => {
+  const uid = requireAuth(request);
+  const code = normalizeFriendCode(request.data && request.data.code);
+  if (!code) throw new HttpsError("invalid-argument", `친구 코드는 ${FRIEND_CODE_LENGTH}자리예요.`);
+
+  const codeSnap = await friendCodeRef(code).get();
+  if (!codeSnap.exists) throw new HttpsError("not-found", "그 코드를 가진 유저를 찾지 못했어요.");
+  const targetUid = codeSnap.data().uid;
+  if (targetUid === uid) throw new HttpsError("invalid-argument", "내 코드예요. 친구의 코드를 넣어주세요.");
+
+  // 상한은 트랜잭션 밖에서 센다 — 컬렉션 질의를 트랜잭션에 넣으면 잠금 범위가 커진다.
+  // 동시 요청으로 경계에서 한두 건 넘는 건 스팸 방지 목적상 문제없다.
+  const [mine, theirs] = await Promise.all([countFriendships(uid), countFriendships(targetUid)]);
+  if (mine >= FRIEND_MAX_COUNT) {
+    throw new HttpsError("resource-exhausted", `친구는 요청 포함 최대 ${FRIEND_MAX_COUNT}명까지예요.`);
+  }
+  if (theirs >= FRIEND_MAX_COUNT) {
+    throw new HttpsError("resource-exhausted", "상대의 친구 목록이 가득 찼어요.");
+  }
+
+  return db.runTransaction(async (tx) => {
+    const [targetSnap, fSnap] = await tx.getAll(userRef(targetUid), friendshipRef(uid, targetUid));
+    if (!targetSnap.exists) throw new HttpsError("not-found", "그 코드를 가진 유저를 찾지 못했어요.");
+    const friend = publicProfile(targetUid, targetSnap.data());
+    const now = Date.now();
+
+    if (fSnap.exists) {
+      const f = fSnap.data();
+      if (f.status === "accepted") throw new HttpsError("already-exists", "이미 친구예요.");
+      if (f.requestedBy === uid) {
+        throw new HttpsError("already-exists", "이미 요청을 보냈어요. 수락을 기다려주세요.");
+      }
+      // 상대가 먼저 보낸 요청이 남아 있으면 서로 원한다는 뜻 — 바로 수락으로 처리한다.
+      tx.update(fSnap.ref, { status: "accepted", acceptedAt: now });
+      return { status: "accepted", friend: { ...friend, since: now }, serverTime: now };
+    }
+
+    tx.set(friendshipRef(uid, targetUid), {
+      users: [uid, targetUid],
+      status: "pending",
+      requestedBy: uid,
+      createdAt: now,
+    });
+    return { status: "pending", friend: { ...friend, since: now }, serverTime: now };
+  });
+});
+
+/** 받은 요청 수락 */
+exports.acceptFriendRequest = onCall(async (request) => {
+  const uid = requireAuth(request);
+  const other = request.data && request.data.uid;
+  if (!other || typeof other !== "string" || other === uid) {
+    throw new HttpsError("invalid-argument", "uid 필요");
+  }
+
+  return db.runTransaction(async (tx) => {
+    const fSnap = await tx.get(friendshipRef(uid, other));
+    const f = fSnap.exists ? fSnap.data() : null;
+    // 내가 보낸 요청은 내가 수락할 수 없다 — 상대가 보낸 pending 만 받는다.
+    if (!f || f.status !== "pending" || f.requestedBy === uid) {
+      throw new HttpsError("not-found", "요청을 찾지 못했어요. 상대가 취소했을 수 있어요.");
+    }
+    const now = Date.now();
+    tx.update(fSnap.ref, { status: "accepted", acceptedAt: now });
+    return { ok: true, serverTime: now };
+  });
+});
+
+/** 친구 삭제 · 받은 요청 거절 · 보낸 요청 취소 — 모두 관계 문서를 지우는 같은 동작이다. */
+exports.removeFriend = onCall(async (request) => {
+  const uid = requireAuth(request);
+  const other = request.data && request.data.uid;
+  if (!other || typeof other !== "string" || other === uid) {
+    throw new HttpsError("invalid-argument", "uid 필요");
+  }
+  // 문서 id 에 내 uid 가 들어 있으므로 남의 관계는 애초에 가리킬 수 없다.
+  await friendshipRef(uid, other).delete();
+  return { ok: true, serverTime: Date.now() };
 });
 
 // ─── 회원 탈퇴 (계정 영구 삭제) ──────────────────────────────────────────────
