@@ -17,6 +17,18 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    // 친구 관계·친구 코드·사용자 신고 — 모두 함수만 읽고 쓴다. 상대 정보는 함수가 공개 필드만
+    // 골라 돌려준다. (users/{uid} 아래 visits·blocks 하위 컬렉션은 위 규칙과 무관하게 기본 차단)
+    match /friendships/{id} {
+      allow read, write: if false;
+    }
+    match /friendCodes/{code} {
+      allow read, write: if false;
+    }
+    match /reports/{id} {
+      allow read, write: if false;
+    }
+
     match /tanks/{tankId} {
       allow read: if request.auth != null && resource.data.ownerId == request.auth.uid;
       allow write: if false;

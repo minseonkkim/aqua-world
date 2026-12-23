@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <!-- 초대 코드가 주소에 붙는 페이지라 검색에 노출되지 않게 한다 -->
+  <meta name="robots" content="noindex" />
+  <meta property="og:title" content="AquaWorld에 초대받았어요 🐠" />
+  <meta property="og:description" content="가입하고 7일 안에 초대 코드를 넣으면 둘 다 희귀 알을 받아요." />
+  <title>AquaWorld 초대</title>
+  <style>
+    :root { color-scheme: light dark; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+        "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
+      line-height: 1.7;
+      color: #1c2433;
+      background: #f4f8fb;
+      padding: 24px;
+    }
+    main {
+      max-width: 480px;
+      margin: 0 auto;
+      background: #fff;
+      border-radius: 16px;
+      padding: 32px 24px;
+      box-shadow: 0 8px 30px rgba(20, 50, 80, 0.08);
+      text-align: center;
+    }
+    .hero { font-size: 56px; line-height: 1; margin: 0 0 12px; }
+    h1 { font-size: 22px; margin: 0 0 6px; }
+    .sub { color: #5b6b80; margin: 0 0 24px; font-size: 14px; }
+    .code-box {
+      background: #eef5fb;
+      border: 1px solid #d6e6f3;
+      border-radius: 12px;
+      padding: 16px;
+      margin: 0 0 12px;
+    }
+    .code-label { font-size: 12px; color: #5b6b80; }
+    .code {
+      font-family: ui-monospace, Menlo, Consolas, monospace;
+      font-size: 30px; font-weight: 700; letter-spacing: 4px; margin: 4px 0 0;
+    }
+    button, .store {
+      display: block; width: 100%;
+      border: 0; border-radius: 12px; padding: 14px 0;
+      font-size: 16px; font-weight: 700; cursor: pointer;
+      text-decoration: none; font-family: inherit;
+    }
+    .copy { background: transparent; border: 1px solid #b9cde0; color: inherit; margin-bottom: 12px; }
+    .store { background: #1d72c2; color: #fff; }
+    ol { text-align: left; padding-left: 22px; margin: 24px 0 0; font-size: 14px; }
+    li { margin: 4px 0; }
+    .hidden { display: none; }
+    footer { margin-top: 24px; font-size: 12px; color: #7a8aa0; }
+    @media (prefers-color-scheme: dark) {
+      body { background: #0f1722; color: #dce4ef; }
+      main { background: #18222f; box-shadow: none; }
+      .sub, .code-label { color: #93a3b8; }
+      .code-box { background: #1e2c3b; border-color: #2c3d50; }
+      .copy { border-color: #3a4d63; }
+      footer { color: #8194a8; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <p class="hero">🐠</p>
+    <h1>AquaWorld에 초대받았어요</h1>
+    <p class="sub">나만의 수조에서 물고기를 키우는 힐링 게임이에요.</p>
+
+    <div id="with-code" class="hidden">
+      <div class="code-box">
+        <div class="code-label">초대 코드</div>
+        <p class="code" id="code"></p>
+      </div>
+      <button class="copy" id="copy" type="button">📋 코드 복사</button>
+    </div>
+
+    <a class="store" href="https://play.google.com/store/apps/details?id=aquaworld.app">
+      Google Play에서 받기
+    </a>
+
+    <ol>
+      <li>앱을 설치하고 로그인해요.</li>
+      <li><strong>친구</strong> 탭의 <strong>「초대받았나요?」</strong>에 초대 코드를 넣어요.</li>
+      <li>둘 다 <strong>희귀 알</strong>을 받고 바로 친구가 돼요.</li>
+    </ol>
+    <footer>초대 코드는 가입하고 7일 안에, 한 번만 넣을 수 있어요.</footer>
+  </main>
+
+  <script>
+    // 앱의 친구 코드와 같은 규칙(헷갈리는 0·O·1·I·L 제외, 8자리). 형식이 틀리면 코드 칸을 숨긴다.
+    (function () {
+      var raw = new URLSearchParams(location.search).get("code") || "";
+      var code = raw.toUpperCase().replace(/[\s-]/g, "");
+      if (!/^[23456789ABCDEFGHJKMNPQRSTUVWXYZ]{8}$/.test(code)) return;
+      document.getElementById("code").textContent = code;
+      document.getElementById("with-code").classList.remove("hidden");
+      var btn = document.getElementById("copy");
+      btn.addEventListener("click", function () {
+        var done = function () { btn.textContent = "✅ 복사했어요"; };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(code).then(done, function () { window.prompt("코드를 복사하세요", code); });
+        } else {
+          window.prompt("코드를 복사하세요", code);
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

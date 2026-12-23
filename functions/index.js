@@ -10,6 +10,7 @@ const { onSchedule } = require("firebase-functions/v2/scheduler");
 const { setGlobalOptions } = require("firebase-functions/v2");
 const { defineSecret } = require("firebase-functions/params");
 const logger = require("firebase-functions/logger");
+const crypto = require("crypto");
 
 // 카카오 REST API 키 — `firebase functions:secrets:set KAKAO_REST_API_KEY` 로 주입.
 // 에뮬레이터에서는 functions/.env.local 의 KAKAO_REST_API_KEY 값을 사용한다.
@@ -1230,12 +1231,744 @@ exports.kakaoSignIn = onCall(
   return { customToken, uid };
 });
 
+// ─── 친구 ────────────────────────────────────────────────────────────────────
+// 관계는 friendships/{작은uid_큰uid} 문서 하나로 표현한다. 어느 쪽에서 봐도 같은 id 라
+// 중복 요청·맞요청·동시 수락이 한 문서로 수렴하고, 목록은 users array-contains 단일 필드
+// 질의로 끝난다(복합 인덱스 불필요).
+// status: "pending"(requestedBy 가 보낸 요청) → "accepted". 거절·취소·삭제는 문서를 지운다.
+// 모든 읽기/쓰기는 함수만 한다(규칙에서 클라 접근 차단) — 상대 정보도 공개 필드만 골라 돌려준다.
+
+// 친구 + 주고받은 요청 합계 상한. 코드를 긁어모아 요청을 뿌리는 스팸을 막는 용도.
+const FRIEND_MAX_COUNT = 100;
+const FRIEND_CODE_LENGTH = 8;
+// 헷갈리는 글자(0·O, 1·I·L)를 뺐다 — 말로 불러 주거나 손으로 옮겨 적어도 틀리지 않게.
+const FRIEND_CODE_ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ";
+const FRIEND_CODE_RE = new RegExp(`^[${FRIEND_CODE_ALPHABET}]{${FRIEND_CODE_LENGTH}}$`);
+// Firestore create() 가 이미 있는 문서에서 던지는 gRPC ALREADY_EXISTS
+const GRPC_ALREADY_EXISTS = 6;
+
+const friendshipId = (a, b) => (a < b ? `${a}_${b}` : `${b}_${a}`);
+const friendshipRef = (a, b) => db.doc(`friendships/${friendshipId(a, b)}`);
+const friendCodeRef = (code) => db.doc(`friendCodes/${code}`);
+
+function randomFriendCode() {
+  let code = "";
+  for (let i = 0; i < FRIEND_CODE_LENGTH; i++) {
+    code += FRIEND_CODE_ALPHABET[crypto.randomInt(FRIEND_CODE_ALPHABET.length)];
+  }
+  return code;
+}
+
+/** 입력 코드 정규화(대문자, 공백·하이픈 제거). 형식이 틀리면 null. */
+function normalizeFriendCode(input) {
+  if (typeof input !== "string") return null;
+  const code = input.toUpperCase().replace(/[\s-]/g, "");
+  return FRIEND_CODE_RE.test(code) ? code : null;
+}
+
+/**
+ * 유저의 친구 코드를 돌려준다. 없으면 발급한다(기존 유저 호환 — 가입 시점이 아니라 처음
+ * 친구 탭을 열 때 만든다).
+ */
+async function ensureFriendCode(uid) {
+  const snap = await userRef(uid).get();
+  if (!snap.exists) throw new HttpsError("not-found", "유저 없음");
+  if (snap.data().friendCode) return snap.data().friendCode;
+
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const code = randomFriendCode();
+    try {
+      // create() 는 같은 코드가 이미 있으면 실패한다 — 다른 유저와의 충돌을 원자적으로 거른다.
+      await friendCodeRef(code).create({ uid, createdAt: Date.now() });
+    } catch (err) {
+      if (err && err.code === GRPC_ALREADY_EXISTS) continue;
+      throw err;
+    }
+    // 친구 탭을 두 기기에서 동시에 열면 코드가 둘 생길 수 있다. user 에는 먼저 기록된 하나만
+    // 남기고, 진 쪽 코드는 지워 아무도 못 쓰는 코드가 남지 않게 한다.
+    const winner = await db.runTransaction(async (tx) => {
+      const uSnap = await tx.get(userRef(uid));
+      const current = uSnap.exists ? uSnap.data().friendCode : null;
+      if (current) return current;
+      tx.set(userRef(uid), { friendCode: code }, { merge: true });
+      return code;
+    });
+    if (winner !== code) await friendCodeRef(code).delete();
+    return winner;
+  }
+  throw new HttpsError("unavailable", "친구 코드를 만들지 못했어요. 다시 시도해주세요.");
+}
+
+/** 친구 목록·요청에 보여 줄 공개 필드만 고른다. 이메일·재화·토큰 등은 절대 내보내지 않는다. */
+function publicProfile(uid, user) {
+  return {
+    uid,
+    displayName: user.displayName || "AquaWorld 유저",
+    photoURL: user.photoURL || null,
+    level: user.level || 1,
+    lastActiveAt: user.lastActiveAt || 0,
+    speciesCount: (user.collectedSpecies || []).length,
+  };
+}
+
+/** uid 가 들어간 friendships 문서 수(친구 + 주고받은 요청). 트랜잭션 밖에서 센다. */
+async function countFriendships(uid) {
+  const agg = await db.collection("friendships").where("users", "array-contains", uid).count().get();
+  return agg.data().count;
+}
+
+/** 내 친구 코드 + 친구 목록 + 받은/보낸 요청 */
+exports.getFriends = onCall(async (request) => {
+  const uid = requireAuth(request);
+  const friendCode = await ensureFriendCode(uid);
+
+  const [snap, blockSnap] = await Promise.all([
+    db.collection("friendships").where("users", "array-contains", uid).get(),
+    db.collection(`users/${uid}/blocks`).get(),
+  ]);
+  const rows = snap.docs.map((d) => d.data());
+  const blockedIds = blockSnap.docs.map((d) => d.id);
+  const otherIds = [...new Set([...rows.map((r) => r.users.find((u) => u !== uid)), ...blockedIds].filter(Boolean))];
+
+  // 내 문서도 같이 읽는다 — 오늘 들른 친구(방문 상한 안내)와 초대 현황에 쓴다.
+  const [meSnap, ...userSnaps] = await db.getAll(userRef(uid), ...otherIds.map((id) => userRef(id)));
+  const profiles = new Map();
+  userSnaps.forEach((s) => {
+    if (s.exists) profiles.set(s.id, publicProfile(s.id, s.data()));
+  });
+  const me = meSnap.exists ? meSnap.data() : {};
+  const fv = me.friendVisits;
+  const visitedToday = fv && fv.day === kstDayKey(Date.now()) ? fv.uids : [];
+  const blocked = blockSnap.docs
+    .filter((d) => profiles.has(d.id))
+    .map((d) => {
+      const p = profiles.get(d.id);
+      return { uid: p.uid, displayName: p.displayName, photoURL: p.photoURL, blockedAt: d.data().at || 0 };
+    })
+    .sort((a, b) => b.blockedAt - a.blockedAt);
+
+  const friends = [];
+  const incoming = [];
+  const outgoing = [];
+  for (const r of rows) {
+    const other = r.users.find((u) => u !== uid);
+    const profile = profiles.get(other);
+    // 상대 문서가 없으면(탈퇴 정리 전 등) 눌러도 아무것도 못 하는 항목이라 숨긴다.
+    if (!profile) continue;
+    if (r.status === "accepted") friends.push({ ...profile, since: r.acceptedAt || r.createdAt });
+    else if (r.requestedBy === uid) outgoing.push({ ...profile, since: r.createdAt });
+    else incoming.push({ ...profile, since: r.createdAt });
+  }
+  // 친구는 최근 접속 순(방금 들어온 친구부터 들르게), 요청은 최신 순
+  friends.sort((a, b) => b.lastActiveAt - a.lastActiveAt);
+  incoming.sort((a, b) => b.since - a.since);
+  outgoing.sort((a, b) => b.since - a.since);
+
+  return {
+    friendCode,
+    friends,
+    incoming,
+    outgoing,
+    visitedToday,
+    visitLimit: FRIEND_VISIT_DAILY_LIMIT,
+    blocked,
+    invite: {
+      // 내가 초대해 들어온 사람 수와 보상 상한
+      count: me.inviteCount || 0,
+      rewardMax: INVITE_REWARD_MAX,
+      // 내가 아직 초대 코드를 넣을 수 있으면 마감 시각, 아니면 0
+      redeemDeadline: inviteDeadline(me) > Date.now() ? inviteDeadline(me) : 0,
+    },
+    serverTime: Date.now(),
+  };
+});
+
+/** 친구 코드로 요청 보내기. 상대가 이미 나에게 요청을 보낸 상태면 바로 친구가 된다. */
+exports.sendFriendRequest = onCall(async (request) => {
+  const uid = requireAuth(request);
+  const code = normalizeFriendCode(request.data && request.data.code);
+  if (!code) throw new HttpsError("invalid-argument", `친구 코드는 ${FRIEND_CODE_LENGTH}자리예요.`);
+
+  const codeSnap = await friendCodeRef(code).get();
+  if (!codeSnap.exists) throw new HttpsError("not-found", "그 코드를 가진 유저를 찾지 못했어요.");
+  const targetUid = codeSnap.data().uid;
+  if (targetUid === uid) throw new HttpsError("invalid-argument", "내 코드예요. 친구의 코드를 넣어주세요.");
+
+  // 상한은 트랜잭션 밖에서 센다 — 컬렉션 질의를 트랜잭션에 넣으면 잠금 범위가 커진다.
+  // 동시 요청으로 경계에서 한두 건 넘는 건 스팸 방지 목적상 문제없다.
+  const [mine, theirs] = await Promise.all([countFriendships(uid), countFriendships(targetUid)]);
+  if (mine >= FRIEND_MAX_COUNT) {
+    throw new HttpsError("resource-exhausted", `친구는 요청 포함 최대 ${FRIEND_MAX_COUNT}명까지예요.`);
+  }
+  if (theirs >= FRIEND_MAX_COUNT) {
+    throw new HttpsError("resource-exhausted", "상대의 친구 목록이 가득 찼어요.");
+  }
+
+  return db.runTransaction(async (tx) => {
+    const [targetSnap, fSnap] = await tx.getAll(userRef(targetUid), friendshipRef(uid, targetUid));
+    const blocks = await readBlocks(tx, uid, targetUid);
+    // 상대가 나를 차단했으면 코드가 없는 것과 똑같이 보이게 한다(차단 사실을 드러내지 않음).
+    if (!targetSnap.exists || blocks.bBlockedA) {
+      throw new HttpsError("not-found", "그 코드를 가진 유저를 찾지 못했어요.");
+    }
+    if (blocks.aBlockedB) {
+      throw new HttpsError("failed-precondition", "차단한 사용자예요. 차단을 풀면 요청할 수 있어요.");
+    }
+    const friend = publicProfile(targetUid, targetSnap.data());
+    const now = Date.now();
+
+    if (fSnap.exists) {
+      const f = fSnap.data();
+      if (f.status === "accepted") throw new HttpsError("already-exists", "이미 친구예요.");
+      if (f.requestedBy === uid) {
+        throw new HttpsError("already-exists", "이미 요청을 보냈어요. 수락을 기다려주세요.");
+      }
+      // 상대가 먼저 보낸 요청이 남아 있으면 서로 원한다는 뜻 — 바로 수락으로 처리한다.
+      tx.update(fSnap.ref, { status: "accepted", acceptedAt: now });
+      return { status: "accepted", friend: { ...friend, since: now }, serverTime: now };
+    }
+
+    tx.set(friendshipRef(uid, targetUid), {
+      users: [uid, targetUid],
+      status: "pending",
+      requestedBy: uid,
+      createdAt: now,
+    });
+    return { status: "pending", friend: { ...friend, since: now }, serverTime: now };
+  });
+});
+
+/** 받은 요청 수락 */
+exports.acceptFriendRequest = onCall(async (request) => {
+  const uid = requireAuth(request);
+  const other = request.data && request.data.uid;
+  if (!other || typeof other !== "string" || other === uid) {
+    throw new HttpsError("invalid-argument", "uid 필요");
+  }
+
+  return db.runTransaction(async (tx) => {
+    const fSnap = await tx.get(friendshipRef(uid, other));
+    const f = fSnap.exists ? fSnap.data() : null;
+    // 내가 보낸 요청은 내가 수락할 수 없다 — 상대가 보낸 pending 만 받는다.
+    if (!f || f.status !== "pending" || f.requestedBy === uid) {
+      throw new HttpsError("not-found", "요청을 찾지 못했어요. 상대가 취소했을 수 있어요.");
+    }
+    const now = Date.now();
+    tx.update(fSnap.ref, { status: "accepted", acceptedAt: now });
+    return { ok: true, serverTime: now };
+  });
+});
+
+/** 친구 삭제 · 받은 요청 거절 · 보낸 요청 취소 — 모두 관계 문서를 지우는 같은 동작이다. */
+exports.removeFriend = onCall(async (request) => {
+  const uid = requireAuth(request);
+  const other = request.data && request.data.uid;
+  if (!other || typeof other !== "string" || other === uid) {
+    throw new HttpsError("invalid-argument", "uid 필요");
+  }
+  // 문서 id 에 내 uid 가 들어 있으므로 남의 관계는 애초에 가리킬 수 없다.
+  await friendshipRef(uid, other).delete();
+  return { ok: true, serverTime: Date.now() };
+});
+
+// ─── 친구 수조 방문 · 하트 · 먹이 ────────────────────────────────────────────
+// 방문 기록은 users/{주인}/visits/{방문자uid}_{KST날짜} 에 하루 한 문서로 남긴다. 같은 친구가
+// 하루에 여러 번 들어와도 한 줄로 모이고, 하트·먹이 "하루 1번" 판정도 이 문서 하나로 끝난다.
+// 방문자 이름·사진은 복사해 두지 않는다 — 기록을 읽을 때 users 에서 찾아 붙인다(이름을 바꾸면
+// 바로 반영되고, 탈퇴한 방문자는 자연히 빠진다).
+
+// 하루에 둘러볼 수 있는 서로 다른 친구 수. 같은 친구를 다시 보는 건 세지 않는다.
+const FRIEND_VISIT_DAILY_LIMIT = 10;
+// 친구 먹이는 내 먹이(feedFish)의 절반만 성장을 당긴다 — 친구끼리 성장을 몰아주는 품앗이가
+// 내 손으로 키우는 것보다 빨라지지 않게.
+const FRIEND_FEED_BOOST_SECONDS = Math.floor(G.FEED_GROWTH_BOOST_SECONDS / 2);
+const VISIT_LOG_LIMIT = 30;
+// 이보다 오래된 방문 기록은 기록을 읽을 때 지운다(앱 알림함도 최근 것만 보관한다).
+const VISIT_LOG_TTL_MS = 14 * 24 * 60 * 60 * 1000;
+
+/** KST 기준 날짜 키(YYYYMMDD). 광고용 dayKey 는 런타임(UTC) 날짜라 자정 리셋이 9시간 어긋난다. */
+function kstDayKey(ms) {
+  const d = new Date(ms + KST_OFFSET_MS);
+  const mm = String(d.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(d.getUTCDate()).padStart(2, "0");
+  return `${d.getUTCFullYear()}${mm}${dd}`;
+}
+
+const visitRef = (ownerUid, visitorUid, day) => db.doc(`users/${ownerUid}/visits/${visitorUid}_${day}`);
+
+/** 요청의 친구 uid. 형식만 본다 — 친구 관계인지는 각 함수가 트랜잭션 안에서 확인한다. */
+function readFriendUid(request, uid) {
+  const other = request.data && request.data.uid;
+  if (!other || typeof other !== "string" || other === uid) {
+    throw new HttpsError("invalid-argument", "uid 필요");
+  }
+  return other;
+}
+
+function assertFriends(fSnap) {
+  if (!fSnap.exists || fSnap.data().status !== "accepted") {
+    throw new HttpsError("permission-denied", "친구의 수조만 볼 수 있어요.");
+  }
+}
+
+/** 친구에게 보여 줄 수조. 꾸미기 프리셋은 주인만 쓰는 저장 슬롯이라 뺀다. */
+function friendViewTank(tank, now) {
+  const { decorationPresets, ...rest } = stripTank(tank);
+  void decorationPresets;
+  return { ...rest, fish: withGrownFish(rest.fish, now) };
+}
+
+// 에뮬레이터에는 FCM 자격 증명이 없어 발송이 메타데이터 서버 대기로 60초 멈추고, 그 사이 호출이
+// 시간 초과로 실패한다. 에뮬레이터에선 보낼 내용만 로그로 남긴다.
+const IS_FUNCTIONS_EMULATOR = process.env.FUNCTIONS_EMULATOR === "true";
+// 푸시를 보낼 때쯤엔 방문·하트·먹이·초대가 이미 저장돼 있다. 발송이 늦어져도 그 동작이 실패한
+// 것처럼 보이지 않게 기다리는 시간을 자른다.
+const PUSH_WAIT_MS = 8000;
+
+/** 푸시 1건 발송 + 무효 토큰 정리. 실패해도 호출한 동작은 성공으로 둔다(알림은 부가 기능). */
+async function sendPushToUser(uid, tokens, message) {
+  const list = (tokens || []).filter(Boolean);
+  if (list.length === 0) return;
+  if (IS_FUNCTIONS_EMULATOR) {
+    logger.info("push skipped on emulator", {
+      uid,
+      tokens: list.length,
+      title: message.notification && message.notification.title,
+      body: message.notification && message.notification.body,
+      notifId: message.data && message.data.notifId,
+    });
+    return;
+  }
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`push timed out after ${PUSH_WAIT_MS}ms`)), PUSH_WAIT_MS);
+  });
+  try {
+    const res = await Promise.race([
+      admin.messaging().sendEachForMulticast({ tokens: list, ...message }),
+      timeout,
+    ]);
+    const invalid = [];
+    res.responses.forEach((r, i) => {
+      if (!r.success) invalid.push(list[i]);
+    });
+    if (invalid.length > 0) {
+      await userRef(uid).set({ fcmTokens: FieldValue.arrayRemove(...invalid) }, { merge: true });
+    }
+  } catch (err) {
+    logger.warn("sendPushToUser failed", { uid, error: String(err) });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// 친구 방문 관련 푸시. 방문(첫 방문)·하트·먹이가 각자 하루 1번이라 친구 한 명당 하루 최대 3개다.
+// tag 를 종류별로 달리해 웹 알림이 서로 덮어쓰지 않게 하고, notifId 는 앱이 방문 기록으로 만드는
+// 알림 id(종류_방문문서id)와 같게 둬서 푸시와 기록이 알림함에 두 줄로 겹치지 않게 한다.
+const FRIEND_PUSH = {
+  visit: { emoji: "👋", title: "👋 친구가 놀러 왔어요", body: (name) => `${name}님이 내 수조를 구경하고 있어요` },
+  heart: { emoji: "❤️", title: "❤️ 하트를 받았어요", body: (name) => `${name}님이 내 수조에 하트를 보냈어요` },
+  feed: { emoji: "🍖", title: "🍖 친구가 먹이를 줬어요", body: (name) => `${name}님이 물고기들에게 먹이를 줬어요` },
+};
+
+function sendFriendPush(ownerUid, tokens, kind, visitorUid, visitorName, day) {
+  const m = FRIEND_PUSH[kind];
+  return sendPushToUser(ownerUid, tokens, {
+    notification: { title: m.title, body: m.body(visitorName) },
+    data: {
+      type: "visit",
+      emoji: m.emoji,
+      tag: `${kind}_${visitorUid}`,
+      link: "/friends",
+      notifId: `${kind}_${visitorUid}_${day}`,
+    },
+    webpush: { fcmOptions: { link: "/" } },
+  });
+}
+
+/**
+ * 친구 수조 보기. 하루 방문 상한을 세고, 주인에게 방문 기록(+하루 1번 푸시)을 남긴다.
+ * tankId 가 없거나 그 친구의 수조가 아니면 첫 수조를 보여 준다.
+ */
+exports.visitFriendTank = onCall(async (request) => {
+  const uid = requireAuth(request);
+  const friendUid = readFriendUid(request, uid);
+  const wantedTankId = request.data && typeof request.data.tankId === "string" ? request.data.tankId : null;
+  const now = Date.now();
+  const day = kstDayKey(now);
+
+  const result = await db.runTransaction(async (tx) => {
+    const [meSnap, ownerSnap, fSnap, vSnap] = await tx.getAll(
+      userRef(uid),
+      userRef(friendUid),
+      friendshipRef(uid, friendUid),
+      visitRef(friendUid, uid, day),
+    );
+    if (!meSnap.exists) throw new HttpsError("not-found", "유저 없음");
+    assertFriends(fSnap);
+    if (!ownerSnap.exists) throw new HttpsError("not-found", "친구를 찾지 못했어요.");
+    const me = meSnap.data();
+    const owner = ownerSnap.data();
+
+    // 상한은 "오늘 처음 들르는 친구"에만 건다 — 이미 본 친구의 다른 수조로 넘어가거나 다시
+    // 들어오는 건 막지 않는다.
+    const fv = me.friendVisits && me.friendVisits.day === day ? me.friendVisits : { day, uids: [] };
+    const firstToday = !fv.uids.includes(friendUid);
+    if (firstToday && fv.uids.length >= FRIEND_VISIT_DAILY_LIMIT) {
+      throw new HttpsError(
+        "resource-exhausted",
+        `오늘은 친구 수조를 ${FRIEND_VISIT_DAILY_LIMIT}곳까지 볼 수 있어요. 내일 또 놀러 가요!`,
+      );
+    }
+
+    const ids = Array.isArray(owner.tanks) ? owner.tanks : [];
+    const tankSnaps = ids.length > 0 ? await tx.getAll(...ids.map((id) => tankRef(id))) : [];
+    const tanks = tankSnaps.filter((s) => s.exists && s.data().ownerId === friendUid).map((s) => s.data());
+    if (tanks.length === 0) throw new HttpsError("not-found", "친구 수조를 찾지 못했어요.");
+    const tank = tanks.find((t) => t.id === wantedTankId) || tanks[0];
+
+    if (firstToday) {
+      tx.set(userRef(uid), { friendVisits: { day, uids: [...fv.uids, friendUid] } }, { merge: true });
+    }
+    const visit = vSnap.exists ? vSnap.data() : null;
+    if (!visit) {
+      tx.set(vSnap.ref, { visitorUid: uid, day, firstAt: now, at: now, hearted: false, fed: false });
+    }
+
+    return {
+      response: {
+        friend: publicProfile(friendUid, owner),
+        tank: friendViewTank(tank, now),
+        tanks: tanks.map((t) => ({
+          id: t.id,
+          name: t.name,
+          environment: t.environment,
+          fishCount: (t.fish || []).length,
+        })),
+        today: { hearted: !!(visit && visit.hearted), fed: !!(visit && visit.fed) },
+        visitsToday: firstToday ? fv.uids.length + 1 : fv.uids.length,
+        visitLimit: FRIEND_VISIT_DAILY_LIMIT,
+        serverTime: now,
+      },
+      // 같은 친구가 하루에 몇 번을 들어와도 푸시는 첫 방문 한 번만 — 알림 폭탄 방지
+      push: visit ? null : { tokens: owner.fcmTokens, visitorName: publicProfile(uid, me).displayName },
+    };
+  });
+
+  if (result.push) {
+    await sendFriendPush(friendUid, result.push.tokens, "visit", uid, result.push.visitorName, day);
+  }
+  return result.response;
+});
+
+/**
+ * 친구 수조에 하트 · 먹이. 친구마다 하루 1번씩이고, 그날 수조에 먼저 들어가 있어야 한다.
+ * 받은 사람에게는 하트·먹이마다 푸시가 간다(각자 하루 1번이라 반복 알림은 생기지 않는다).
+ */
+exports.friendInteract = onCall(async (request) => {
+  const uid = requireAuth(request);
+  const friendUid = readFriendUid(request, uid);
+  const action = request.data && request.data.action;
+  if (action !== "heart" && action !== "feed") throw new HttpsError("invalid-argument", "action 필요");
+  const tankId = request.data && typeof request.data.tankId === "string" ? request.data.tankId : null;
+  if (action === "feed" && !tankId) throw new HttpsError("invalid-argument", "tankId 필요");
+  const now = Date.now();
+  const day = kstDayKey(now);
+
+  const result = await db.runTransaction(async (tx) => {
+    // 주인 문서는 푸시 토큰, 내 문서는 푸시에 넣을 이름 때문에 읽는다.
+    const refs = [friendshipRef(uid, friendUid), visitRef(friendUid, uid, day), userRef(uid), userRef(friendUid)];
+    if (action === "feed") refs.push(tankRef(tankId));
+    const [fSnap, vSnap, meSnap, ownerSnap, tSnap] = await tx.getAll(...refs);
+    assertFriends(fSnap);
+    // 오늘 방문 기록은 수조를 열 때(visitFriendTank) 생긴다. 없으면 화면을 거치지 않은 호출이다.
+    if (!vSnap.exists) throw new HttpsError("failed-precondition", "친구 수조에 먼저 들어가 주세요.");
+    const visit = vSnap.data();
+    const flag = action === "heart" ? "hearted" : "fed";
+    if (visit[flag]) {
+      throw new HttpsError(
+        "already-exists",
+        action === "heart" ? "오늘은 이미 하트를 보냈어요." : "오늘은 이미 먹이를 줬어요.",
+      );
+    }
+
+    let tank = null;
+    if (action === "feed") {
+      if (!tSnap.exists || tSnap.data().ownerId !== friendUid) {
+        throw new HttpsError("not-found", "수조를 찾지 못했어요.");
+      }
+      const data = tSnap.data();
+      const grown = withGrownFish(data.fish, now);
+      if (grown.length === 0) throw new HttpsError("failed-precondition", "아직 물고기가 없는 수조예요.");
+      // feedFish 와 같은 효과를 수조 전체에 주되, 성장 가속은 절반이고 진주 보상·청결도 감소는
+      // 없다. 남의 수조를 더럽히거나 남의 먹이로 내가 재화를 버는 구조를 만들지 않으려고.
+      const fish = grown.map((f) => {
+        const boosted = {
+          ...f,
+          feedCount: (f.feedCount || 0) + 1,
+          lastFedAt: now,
+          mood: "happy",
+          growthBoostSeconds: (f.growthBoostSeconds || 0) + FRIEND_FEED_BOOST_SECONDS,
+        };
+        return applyGrowthAdvance(boosted, now) || boosted;
+      });
+      tank = { ...data, fish, updatedAt: now };
+      tx.set(tSnap.ref, tank);
+    }
+    tx.update(vSnap.ref, { [flag]: true, [`${flag}At`]: now, at: now });
+
+    return {
+      response: {
+        today: {
+          hearted: action === "heart" || !!visit.hearted,
+          fed: action === "feed" || !!visit.fed,
+        },
+        ...(tank ? { tank: friendViewTank(tank, now) } : {}),
+        serverTime: now,
+      },
+      push: {
+        tokens: ownerSnap.exists ? ownerSnap.data().fcmTokens : null,
+        visitorName: publicProfile(uid, meSnap.exists ? meSnap.data() : {}).displayName,
+      },
+    };
+  });
+
+  // 트랜잭션이 끝난 뒤에 보낸다 — 재시도로 같은 푸시가 두 번 나가지 않게.
+  await sendFriendPush(friendUid, result.push.tokens, action, uid, result.push.visitorName, day);
+  return result.response;
+});
+
+/** 내 수조에 다녀간 친구 기록(최신순). 앱이 이걸 받아 알림함에 넣는다. */
+exports.getVisitLog = onCall(async (request) => {
+  const uid = requireAuth(request);
+  const now = Date.now();
+  const col = db.collection(`users/${uid}/visits`);
+
+  // 오래된 기록 청소 — 이 컬렉션을 읽는 곳이 여기뿐이라 스케줄러를 따로 두지 않는다.
+  const stale = await col.where("at", "<", now - VISIT_LOG_TTL_MS).limit(100).get();
+  if (!stale.empty) {
+    const batch = db.batch();
+    stale.docs.forEach((d) => batch.delete(d.ref));
+    await batch.commit();
+  }
+
+  const [snap, blockSnap] = await Promise.all([
+    col.orderBy("at", "desc").limit(VISIT_LOG_LIMIT).get(),
+    db.collection(`users/${uid}/blocks`).get(),
+  ]);
+  // 차단한 사람이 차단 전에 다녀간 기록은 알림으로 다시 띄우지 않는다.
+  const blockedIds = new Set(blockSnap.docs.map((d) => d.id));
+  const rows = snap.docs.map((d) => ({ id: d.id, ...d.data() })).filter((r) => !blockedIds.has(r.visitorUid));
+  const visitorIds = [...new Set(rows.map((r) => r.visitorUid))];
+  const profiles = new Map();
+  if (visitorIds.length > 0) {
+    const userSnaps = await db.getAll(...visitorIds.map((id) => userRef(id)));
+    userSnaps.forEach((s) => {
+      if (s.exists) profiles.set(s.id, publicProfile(s.id, s.data()));
+    });
+  }
+
+  const visits = rows
+    .filter((r) => profiles.has(r.visitorUid))
+    .map((r) => {
+      const p = profiles.get(r.visitorUid);
+      return {
+        id: r.id,
+        visitor: { uid: p.uid, displayName: p.displayName, photoURL: p.photoURL },
+        firstAt: r.firstAt || 0,
+        heartedAt: r.heartedAt || 0,
+        fedAt: r.fedAt || 0,
+      };
+    });
+  return { visits, serverTime: now };
+});
+
+// ─── 차단 · 신고 ─────────────────────────────────────────────────────────────
+// 차단은 users/{차단한 사람}/blocks/{차단당한 사람} 문서. 차단하면 친구 관계(요청 포함)를 지우고,
+// 이후 어느 쪽에서도 친구 요청·초대 코드로 다시 이어지지 않는다. 차단당한 쪽에는 "찾지 못함"
+// 으로만 보여서 차단 사실이 드러나지 않게 한다.
+// 신고는 reports 컬렉션에 서버만 쓴다(feedback 과 같이 콘솔에서 확인). 같은 사람을 여러 번
+// 신고해도 한 건으로 덮어써 쌓이지 않게 id 를 신고자_대상 으로 고정한다.
+
+const REPORT_REASONS = new Set(["nickname", "harassment", "spam", "other"]);
+const REPORT_DETAIL_MAX = 500;
+
+const blockRef = (blocker, blocked) => db.doc(`users/${blocker}/blocks/${blocked}`);
+
+/** a 와 b 사이에 어느 쪽이든 차단이 있는지. 트랜잭션이면 tx 로 읽는다. */
+async function readBlocks(reader, a, b) {
+  const [ab, ba] = await reader.getAll(blockRef(a, b), blockRef(b, a));
+  return { aBlockedB: ab.exists, bBlockedA: ba.exists };
+}
+
+/** 친구 삭제 + 차단. report 가 오면 신고도 같이 남긴다(신고하면 보통 다시 마주치고 싶지 않다). */
+exports.blockUser = onCall(async (request) => {
+  const uid = requireAuth(request);
+  const other = readFriendUid(request, uid);
+  const rawReport = request.data && request.data.report;
+  let report = null;
+  if (rawReport && typeof rawReport === "object") {
+    const reason = REPORT_REASONS.has(rawReport.reason) ? rawReport.reason : "other";
+    const detail = typeof rawReport.detail === "string" ? rawReport.detail.trim().slice(0, REPORT_DETAIL_MAX) : "";
+    report = { reason, detail };
+  }
+
+  const now = Date.now();
+  await db.runTransaction(async (tx) => {
+    const [targetSnap, fSnap] = await tx.getAll(userRef(other), friendshipRef(uid, other));
+    if (!targetSnap.exists) throw new HttpsError("not-found", "사용자를 찾지 못했어요.");
+    if (fSnap.exists) tx.delete(fSnap.ref);
+    tx.set(blockRef(uid, other), { blockedUid: other, at: now });
+    if (report) {
+      const target = targetSnap.data();
+      // 신고 뒤에 상대가 이름·사진을 바꿀 수 있어 신고 시점 값을 함께 남긴다(검토용).
+      tx.set(db.doc(`reports/${uid}_${other}`), {
+        reporterUid: uid,
+        targetUid: other,
+        targetDisplayName: target.displayName || null,
+        targetPhotoURL: target.photoURL || null,
+        reason: report.reason,
+        detail: report.detail || null,
+        createdAt: now,
+      });
+    }
+  });
+  return { ok: true, serverTime: now };
+});
+
+exports.unblockUser = onCall(async (request) => {
+  const uid = requireAuth(request);
+  const other = readFriendUid(request, uid);
+  await blockRef(uid, other).delete();
+  return { ok: true, serverTime: Date.now() };
+});
+
+// ─── 친구 초대 보상 ──────────────────────────────────────────────────────────
+// 초대 코드는 친구 코드와 같다. 가입 7일 안의 새 유저가 먼저 가입한 사람의 코드를 한 번 넣으면
+// 둘 다 희귀 알을 받고 바로 친구가 된다. 초대한 쪽 보상은 10명까지만(가짜 계정으로 알을
+// 찍어내는 걸 막는 선). 그 뒤로도 초대 자체와 친구 맺기는 된다.
+
+const INVITE_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+const INVITE_REWARD_MAX = 10;
+const INVITE_REWARD_TIER = "rare";
+
+/** 아직 초대 코드를 넣을 수 있으면 그 마감 시각(ms), 아니면 0 */
+function inviteDeadline(user) {
+  if (user.invitedBy || !user.createdAt) return 0;
+  return user.createdAt + INVITE_WINDOW_MS;
+}
+
+exports.redeemInvite = onCall(async (request) => {
+  const uid = requireAuth(request);
+  const code = normalizeFriendCode(request.data && request.data.code);
+  if (!code) throw new HttpsError("invalid-argument", `초대 코드는 ${FRIEND_CODE_LENGTH}자리예요.`);
+
+  const codeSnap = await friendCodeRef(code).get();
+  if (!codeSnap.exists) throw new HttpsError("not-found", "그 코드를 가진 유저를 찾지 못했어요.");
+  const inviterUid = codeSnap.data().uid;
+  if (inviterUid === uid) throw new HttpsError("invalid-argument", "내 코드예요. 초대해 준 친구의 코드를 넣어주세요.");
+
+  // 친구 상한은 트랜잭션 밖에서 센다(sendFriendRequest 와 같은 이유). 꽉 찼으면 보상만 주고
+  // 친구 맺기는 건너뛴다 — 보상까지 막으면 새 유저 쪽에서 이유를 알 수 없다.
+  const [mine, theirs] = await Promise.all([countFriendships(uid), countFriendships(inviterUid)]);
+  const roomForFriend = mine < FRIEND_MAX_COUNT && theirs < FRIEND_MAX_COUNT;
+  const now = Date.now();
+
+  const result = await db.runTransaction(async (tx) => {
+    const [meSnap, inviterSnap, fSnap] = await tx.getAll(
+      userRef(uid),
+      userRef(inviterUid),
+      friendshipRef(uid, inviterUid),
+    );
+    const blocks = await readBlocks(tx, uid, inviterUid);
+    if (!meSnap.exists) throw new HttpsError("not-found", "유저 없음");
+    // 차단 관계는 코드가 없는 것과 똑같이 보이게 한다.
+    if (!inviterSnap.exists || blocks.aBlockedB || blocks.bBlockedA) {
+      throw new HttpsError("not-found", "그 코드를 가진 유저를 찾지 못했어요.");
+    }
+    const me = meSnap.data();
+    const inviter = inviterSnap.data();
+
+    if (me.invitedBy) throw new HttpsError("already-exists", "초대 코드는 한 번만 넣을 수 있어요.");
+    if (!inviteDeadline(me) || now > inviteDeadline(me)) {
+      throw new HttpsError("failed-precondition", "초대 코드는 가입하고 7일 안에만 넣을 수 있어요.");
+    }
+    // 나중에 가입한 사람이 먼저 가입한 사람을 "초대"할 수는 없다. 새 계정 둘이 서로의 코드를
+    // 넣어 알을 두 번씩 받는 것도 이걸로 막힌다.
+    if (!inviter.createdAt || inviter.createdAt > me.createdAt) {
+      throw new HttpsError("failed-precondition", "나보다 먼저 가입한 친구의 초대 코드만 넣을 수 있어요.");
+    }
+
+    me.invitedBy = inviterUid;
+    me.invitedAt = now;
+    me.inventory = [...(me.inventory || []), makeEgg(INVITE_REWARD_TIER)];
+
+    const inviteCount = (inviter.inviteCount || 0) + 1;
+    const inviterRewarded = inviteCount <= INVITE_REWARD_MAX;
+    const inviterPatch = { inviteCount };
+    if (inviterRewarded) inviterPatch.inventory = [...(inviter.inventory || []), makeEgg(INVITE_REWARD_TIER)];
+
+    let friended = false;
+    if (fSnap.exists) {
+      if (fSnap.data().status !== "accepted") tx.update(fSnap.ref, { status: "accepted", acceptedAt: now });
+      friended = true;
+    } else if (roomForFriend) {
+      tx.set(fSnap.ref, {
+        users: [uid, inviterUid],
+        status: "accepted",
+        requestedBy: inviterUid,
+        createdAt: now,
+        acceptedAt: now,
+      });
+      friended = true;
+    }
+
+    tx.set(userRef(uid), me);
+    tx.set(userRef(inviterUid), inviterPatch, { merge: true });
+    return {
+      response: {
+        user: me,
+        friend: publicProfile(inviterUid, inviter),
+        friended,
+        serverTime: now,
+      },
+      push: {
+        tokens: inviter.fcmTokens,
+        name: publicProfile(uid, me).displayName,
+        rewarded: inviterRewarded,
+      },
+    };
+  });
+
+  const { push } = result;
+  await sendPushToUser(inviterUid, push.tokens, {
+    notification: {
+      title: "🎁 친구가 내 초대로 들어왔어요",
+      body: push.rewarded ? `${push.name}님과 친구가 됐어요. 희귀 알을 받았어요!` : `${push.name}님과 친구가 됐어요.`,
+    },
+    data: { type: "invite", emoji: "🎁", tag: `invite_${uid}`, link: "/friends", notifId: `invite_${uid}` },
+    webpush: { fcmOptions: { link: "/" } },
+  });
+  return result.response;
+});
+
 // ─── 회원 탈퇴 (계정 영구 삭제) ──────────────────────────────────────────────
-// users/{uid} 문서 + ownerId==uid 인 모든 tanks 문서 + Auth 계정 자체를 삭제.
-// 처리방침 제7조에 따라 30일 이내 영구 삭제 의무를 즉시 이행한다.
+// users/{uid} 문서(하위 컬렉션 포함) + ownerId==uid 인 모든 tanks 문서 + 친구 관련 흔적 +
+// Auth 계정 자체를 삭제. 처리방침 제7조에 따라 30일 이내 영구 삭제 의무를 즉시 이행한다.
+
+/** 질의 결과 문서를 전부 지운다. BulkWriter 가 500건 배치 상한을 알아서 나눈다. */
+async function deleteQueryDocs(query) {
+  const snap = await query.get();
+  if (snap.empty) return;
+  const writer = db.bulkWriter();
+  snap.docs.forEach((d) => writer.delete(d.ref));
+  await writer.close();
+}
 
 exports.deleteAccount = onCall(async (request) => {
   const uid = requireAuth(request);
+  const uSnap = await userRef(uid).get();
+  const friendCode = uSnap.exists ? uSnap.data().friendCode : null;
 
   // 1. 소유 tanks 일괄 삭제 (개수가 적으므로 단일 batch 로 충분)
   const tanksSnap = await db.collection("tanks").where("ownerId", "==", uid).get();
@@ -1245,10 +1978,22 @@ exports.deleteAccount = onCall(async (request) => {
     await batch.commit();
   }
 
-  // 2. user 문서 삭제
-  await userRef(uid).delete();
+  // 2. 친구 흔적 — 다른 사람 쪽에 남는 내 uid 까지 지운다.
+  //    (다른 유저 하위 컬렉션을 가로지르는 질의는 firestore.indexes.json 의 컬렉션 그룹 색인이 필요)
+  await Promise.all([
+    deleteQueryDocs(db.collection("friendships").where("users", "array-contains", uid)),
+    deleteQueryDocs(db.collectionGroup("visits").where("visitorUid", "==", uid)),
+    deleteQueryDocs(db.collectionGroup("blocks").where("blockedUid", "==", uid)),
+    deleteQueryDocs(db.collection("reports").where("reporterUid", "==", uid)),
+    deleteQueryDocs(db.collection("reports").where("targetUid", "==", uid)),
+  ]);
+  if (friendCode) await friendCodeRef(friendCode).delete();
 
-  // 3. Firebase Auth 계정 삭제 (이후 클라이언트의 모든 ID 토큰 무효화)
+  // 3. user 문서 + 하위 컬렉션(받은 방문 기록, 내 차단 목록, 광고 nonce) 삭제.
+  //    문서만 지우면 하위 컬렉션은 남는다.
+  await db.recursiveDelete(userRef(uid));
+
+  // 4. Firebase Auth 계정 삭제 (이후 클라이언트의 모든 ID 토큰 무효화)
   try {
     await admin.auth().deleteUser(uid);
   } catch (err) {

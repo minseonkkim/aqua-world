@@ -130,6 +130,14 @@ export const analytics = {
     track('photo_capture', { filter, frame, action }),
   changeEnvironment: (env: string) => track('change_environment', { environment: env }),
   purchaseTank: (count: number) => track('purchase_tank', { count }),
+  /** result: pending(요청 보냄) | accepted(맞요청이라 바로 친구) */
+  friendRequest: (result: 'pending' | 'accepted') => track('friend_request', { result }),
+  friendAccept: () => track('friend_accept'),
+  friendInteract: (action: 'heart' | 'feed') => track('friend_interact', { action }),
+  /** report: 신고까지 같이 했는지 */
+  friendBlock: (report: boolean) => track('friend_block', { report }),
+  inviteShare: (result: 'shared' | 'copied' | 'cancelled' | 'failed') => track('invite_share', { result }),
+  inviteRedeem: () => track('invite_redeem'),
   compendiumMilestoneClaim: (pct: number) =>
     track('compendium_milestone_claim', { pct }),
 };
