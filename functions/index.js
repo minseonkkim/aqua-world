@@ -1518,12 +1518,36 @@ function friendViewTank(tank, now) {
   return { ...rest, fish: withGrownFish(rest.fish, now) };
 }
 
+// 에뮬레이터에는 FCM 자격 증명이 없어 발송이 메타데이터 서버 대기로 60초 멈추고, 그 사이 호출이
+// 시간 초과로 실패한다. 에뮬레이터에선 보낼 내용만 로그로 남긴다.
+const IS_FUNCTIONS_EMULATOR = process.env.FUNCTIONS_EMULATOR === "true";
+// 푸시를 보낼 때쯤엔 방문·하트·먹이·초대가 이미 저장돼 있다. 발송이 늦어져도 그 동작이 실패한
+// 것처럼 보이지 않게 기다리는 시간을 자른다.
+const PUSH_WAIT_MS = 8000;
+
 /** 푸시 1건 발송 + 무효 토큰 정리. 실패해도 호출한 동작은 성공으로 둔다(알림은 부가 기능). */
 async function sendPushToUser(uid, tokens, message) {
   const list = (tokens || []).filter(Boolean);
   if (list.length === 0) return;
+  if (IS_FUNCTIONS_EMULATOR) {
+    logger.info("push skipped on emulator", {
+      uid,
+      tokens: list.length,
+      title: message.notification && message.notification.title,
+      body: message.notification && message.notification.body,
+      notifId: message.data && message.data.notifId,
+    });
+    return;
+  }
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`push timed out after ${PUSH_WAIT_MS}ms`)), PUSH_WAIT_MS);
+  });
   try {
-    const res = await admin.messaging().sendEachForMulticast({ tokens: list, ...message });
+    const res = await Promise.race([
+      admin.messaging().sendEachForMulticast({ tokens: list, ...message }),
+      timeout,
+    ]);
     const invalid = [];
     res.responses.forEach((r, i) => {
       if (!r.success) invalid.push(list[i]);
@@ -1533,7 +1557,33 @@ async function sendPushToUser(uid, tokens, message) {
     }
   } catch (err) {
     logger.warn("sendPushToUser failed", { uid, error: String(err) });
+  } finally {
+    clearTimeout(timer);
   }
+}
+
+// 친구 방문 관련 푸시. 방문(첫 방문)·하트·먹이가 각자 하루 1번이라 친구 한 명당 하루 최대 3개다.
+// tag 를 종류별로 달리해 웹 알림이 서로 덮어쓰지 않게 하고, notifId 는 앱이 방문 기록으로 만드는
+// 알림 id(종류_방문문서id)와 같게 둬서 푸시와 기록이 알림함에 두 줄로 겹치지 않게 한다.
+const FRIEND_PUSH = {
+  visit: { emoji: "👋", title: "👋 친구가 놀러 왔어요", body: (name) => `${name}님이 내 수조를 구경하고 있어요` },
+  heart: { emoji: "❤️", title: "❤️ 하트를 받았어요", body: (name) => `${name}님이 내 수조에 하트를 보냈어요` },
+  feed: { emoji: "🍖", title: "🍖 친구가 먹이를 줬어요", body: (name) => `${name}님이 물고기들에게 먹이를 줬어요` },
+};
+
+function sendFriendPush(ownerUid, tokens, kind, visitorUid, visitorName, day) {
+  const m = FRIEND_PUSH[kind];
+  return sendPushToUser(ownerUid, tokens, {
+    notification: { title: m.title, body: m.body(visitorName) },
+    data: {
+      type: "visit",
+      emoji: m.emoji,
+      tag: `${kind}_${visitorUid}`,
+      link: "/friends",
+      notifId: `${kind}_${visitorUid}_${day}`,
+    },
+    webpush: { fcmOptions: { link: "/" } },
+  });
 }
 
 /**
@@ -1606,17 +1656,15 @@ exports.visitFriendTank = onCall(async (request) => {
   });
 
   if (result.push) {
-    await sendPushToUser(friendUid, result.push.tokens, {
-      notification: { title: "👋 친구가 놀러 왔어요", body: `${result.push.visitorName}님이 내 수조를 구경하고 있어요` },
-      // notifId 는 앱이 방문 기록으로 만드는 알림 id 와 같게 둬서, 푸시와 기록이 두 줄로 겹치지 않게 한다.
-      data: { type: "visit", emoji: "👋", tag: `visit_${uid}`, link: "/friends", notifId: `visit_${uid}_${day}` },
-      webpush: { fcmOptions: { link: "/" } },
-    });
+    await sendFriendPush(friendUid, result.push.tokens, "visit", uid, result.push.visitorName, day);
   }
   return result.response;
 });
 
-/** 친구 수조에 하트 · 먹이. 친구마다 하루 1번씩이고, 그날 수조에 먼저 들어가 있어야 한다. */
+/**
+ * 친구 수조에 하트 · 먹이. 친구마다 하루 1번씩이고, 그날 수조에 먼저 들어가 있어야 한다.
+ * 받은 사람에게는 하트·먹이마다 푸시가 간다(각자 하루 1번이라 반복 알림은 생기지 않는다).
+ */
 exports.friendInteract = onCall(async (request) => {
   const uid = requireAuth(request);
   const friendUid = readFriendUid(request, uid);
@@ -1627,10 +1675,11 @@ exports.friendInteract = onCall(async (request) => {
   const now = Date.now();
   const day = kstDayKey(now);
 
-  return db.runTransaction(async (tx) => {
-    const refs = [friendshipRef(uid, friendUid), visitRef(friendUid, uid, day)];
+  const result = await db.runTransaction(async (tx) => {
+    // 주인 문서는 푸시 토큰, 내 문서는 푸시에 넣을 이름 때문에 읽는다.
+    const refs = [friendshipRef(uid, friendUid), visitRef(friendUid, uid, day), userRef(uid), userRef(friendUid)];
     if (action === "feed") refs.push(tankRef(tankId));
-    const [fSnap, vSnap, tSnap] = await tx.getAll(...refs);
+    const [fSnap, vSnap, meSnap, ownerSnap, tSnap] = await tx.getAll(...refs);
     assertFriends(fSnap);
     // 오늘 방문 기록은 수조를 열 때(visitFriendTank) 생긴다. 없으면 화면을 거치지 않은 호출이다.
     if (!vSnap.exists) throw new HttpsError("failed-precondition", "친구 수조에 먼저 들어가 주세요.");
@@ -1669,14 +1718,24 @@ exports.friendInteract = onCall(async (request) => {
     tx.update(vSnap.ref, { [flag]: true, [`${flag}At`]: now, at: now });
 
     return {
-      today: {
-        hearted: action === "heart" || !!visit.hearted,
-        fed: action === "feed" || !!visit.fed,
+      response: {
+        today: {
+          hearted: action === "heart" || !!visit.hearted,
+          fed: action === "feed" || !!visit.fed,
+        },
+        ...(tank ? { tank: friendViewTank(tank, now) } : {}),
+        serverTime: now,
       },
-      ...(tank ? { tank: friendViewTank(tank, now) } : {}),
-      serverTime: now,
+      push: {
+        tokens: ownerSnap.exists ? ownerSnap.data().fcmTokens : null,
+        visitorName: publicProfile(uid, meSnap.exists ? meSnap.data() : {}).displayName,
+      },
     };
   });
+
+  // 트랜잭션이 끝난 뒤에 보낸다 — 재시도로 같은 푸시가 두 번 나가지 않게.
+  await sendFriendPush(friendUid, result.push.tokens, action, uid, result.push.visitorName, day);
+  return result.response;
 });
 
 /** 내 수조에 다녀간 친구 기록(최신순). 앱이 이걸 받아 알림함에 넣는다. */
