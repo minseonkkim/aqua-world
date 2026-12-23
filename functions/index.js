@@ -1326,13 +1326,14 @@ exports.getFriends = onCall(async (request) => {
   const rows = snap.docs.map((d) => d.data());
   const otherIds = [...new Set(rows.map((r) => r.users.find((u) => u !== uid)).filter(Boolean))];
 
+  // 내 문서도 같이 읽는다 — 오늘 이미 들른 친구 표시(방문 상한 안내)에 쓴다.
+  const [meSnap, ...userSnaps] = await db.getAll(userRef(uid), ...otherIds.map((id) => userRef(id)));
   const profiles = new Map();
-  if (otherIds.length > 0) {
-    const userSnaps = await db.getAll(...otherIds.map((id) => userRef(id)));
-    userSnaps.forEach((s) => {
-      if (s.exists) profiles.set(s.id, publicProfile(s.id, s.data()));
-    });
-  }
+  userSnaps.forEach((s) => {
+    if (s.exists) profiles.set(s.id, publicProfile(s.id, s.data()));
+  });
+  const fv = meSnap.exists ? meSnap.data().friendVisits : null;
+  const visitedToday = fv && fv.day === kstDayKey(Date.now()) ? fv.uids : [];
 
   const friends = [];
   const incoming = [];
@@ -1351,7 +1352,15 @@ exports.getFriends = onCall(async (request) => {
   incoming.sort((a, b) => b.since - a.since);
   outgoing.sort((a, b) => b.since - a.since);
 
-  return { friendCode, friends, incoming, outgoing, serverTime: Date.now() };
+  return {
+    friendCode,
+    friends,
+    incoming,
+    outgoing,
+    visitedToday,
+    visitLimit: FRIEND_VISIT_DAILY_LIMIT,
+    serverTime: Date.now(),
+  };
 });
 
 /** 친구 코드로 요청 보내기. 상대가 이미 나에게 요청을 보낸 상태면 바로 친구가 된다. */
@@ -1433,6 +1442,254 @@ exports.removeFriend = onCall(async (request) => {
   // 문서 id 에 내 uid 가 들어 있으므로 남의 관계는 애초에 가리킬 수 없다.
   await friendshipRef(uid, other).delete();
   return { ok: true, serverTime: Date.now() };
+});
+
+// ─── 친구 수조 방문 · 하트 · 먹이 ────────────────────────────────────────────
+// 방문 기록은 users/{주인}/visits/{방문자uid}_{KST날짜} 에 하루 한 문서로 남긴다. 같은 친구가
+// 하루에 여러 번 들어와도 한 줄로 모이고, 하트·먹이 "하루 1번" 판정도 이 문서 하나로 끝난다.
+// 방문자 이름·사진은 복사해 두지 않는다 — 기록을 읽을 때 users 에서 찾아 붙인다(이름을 바꾸면
+// 바로 반영되고, 탈퇴한 방문자는 자연히 빠진다).
+
+// 하루에 둘러볼 수 있는 서로 다른 친구 수. 같은 친구를 다시 보는 건 세지 않는다.
+const FRIEND_VISIT_DAILY_LIMIT = 10;
+// 친구 먹이는 내 먹이(feedFish)의 절반만 성장을 당긴다 — 친구끼리 성장을 몰아주는 품앗이가
+// 내 손으로 키우는 것보다 빨라지지 않게.
+const FRIEND_FEED_BOOST_SECONDS = Math.floor(G.FEED_GROWTH_BOOST_SECONDS / 2);
+const VISIT_LOG_LIMIT = 30;
+// 이보다 오래된 방문 기록은 기록을 읽을 때 지운다(앱 알림함도 최근 것만 보관한다).
+const VISIT_LOG_TTL_MS = 14 * 24 * 60 * 60 * 1000;
+
+/** KST 기준 날짜 키(YYYYMMDD). 광고용 dayKey 는 런타임(UTC) 날짜라 자정 리셋이 9시간 어긋난다. */
+function kstDayKey(ms) {
+  const d = new Date(ms + KST_OFFSET_MS);
+  const mm = String(d.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(d.getUTCDate()).padStart(2, "0");
+  return `${d.getUTCFullYear()}${mm}${dd}`;
+}
+
+const visitRef = (ownerUid, visitorUid, day) => db.doc(`users/${ownerUid}/visits/${visitorUid}_${day}`);
+
+/** 요청의 친구 uid. 형식만 본다 — 친구 관계인지는 각 함수가 트랜잭션 안에서 확인한다. */
+function readFriendUid(request, uid) {
+  const other = request.data && request.data.uid;
+  if (!other || typeof other !== "string" || other === uid) {
+    throw new HttpsError("invalid-argument", "uid 필요");
+  }
+  return other;
+}
+
+function assertFriends(fSnap) {
+  if (!fSnap.exists || fSnap.data().status !== "accepted") {
+    throw new HttpsError("permission-denied", "친구의 수조만 볼 수 있어요.");
+  }
+}
+
+/** 친구에게 보여 줄 수조. 꾸미기 프리셋은 주인만 쓰는 저장 슬롯이라 뺀다. */
+function friendViewTank(tank, now) {
+  const { decorationPresets, ...rest } = stripTank(tank);
+  void decorationPresets;
+  return { ...rest, fish: withGrownFish(rest.fish, now) };
+}
+
+/** 푸시 1건 발송 + 무효 토큰 정리. 실패해도 호출한 동작은 성공으로 둔다(알림은 부가 기능). */
+async function sendPushToUser(uid, tokens, message) {
+  const list = (tokens || []).filter(Boolean);
+  if (list.length === 0) return;
+  try {
+    const res = await admin.messaging().sendEachForMulticast({ tokens: list, ...message });
+    const invalid = [];
+    res.responses.forEach((r, i) => {
+      if (!r.success) invalid.push(list[i]);
+    });
+    if (invalid.length > 0) {
+      await userRef(uid).set({ fcmTokens: FieldValue.arrayRemove(...invalid) }, { merge: true });
+    }
+  } catch (err) {
+    logger.warn("sendPushToUser failed", { uid, error: String(err) });
+  }
+}
+
+/**
+ * 친구 수조 보기. 하루 방문 상한을 세고, 주인에게 방문 기록(+하루 1번 푸시)을 남긴다.
+ * tankId 가 없거나 그 친구의 수조가 아니면 첫 수조를 보여 준다.
+ */
+exports.visitFriendTank = onCall(async (request) => {
+  const uid = requireAuth(request);
+  const friendUid = readFriendUid(request, uid);
+  const wantedTankId = request.data && typeof request.data.tankId === "string" ? request.data.tankId : null;
+  const now = Date.now();
+  const day = kstDayKey(now);
+
+  const result = await db.runTransaction(async (tx) => {
+    const [meSnap, ownerSnap, fSnap, vSnap] = await tx.getAll(
+      userRef(uid),
+      userRef(friendUid),
+      friendshipRef(uid, friendUid),
+      visitRef(friendUid, uid, day),
+    );
+    if (!meSnap.exists) throw new HttpsError("not-found", "유저 없음");
+    assertFriends(fSnap);
+    if (!ownerSnap.exists) throw new HttpsError("not-found", "친구를 찾지 못했어요.");
+    const me = meSnap.data();
+    const owner = ownerSnap.data();
+
+    // 상한은 "오늘 처음 들르는 친구"에만 건다 — 이미 본 친구의 다른 수조로 넘어가거나 다시
+    // 들어오는 건 막지 않는다.
+    const fv = me.friendVisits && me.friendVisits.day === day ? me.friendVisits : { day, uids: [] };
+    const firstToday = !fv.uids.includes(friendUid);
+    if (firstToday && fv.uids.length >= FRIEND_VISIT_DAILY_LIMIT) {
+      throw new HttpsError(
+        "resource-exhausted",
+        `오늘은 친구 수조를 ${FRIEND_VISIT_DAILY_LIMIT}곳까지 볼 수 있어요. 내일 또 놀러 가요!`,
+      );
+    }
+
+    const ids = Array.isArray(owner.tanks) ? owner.tanks : [];
+    const tankSnaps = ids.length > 0 ? await tx.getAll(...ids.map((id) => tankRef(id))) : [];
+    const tanks = tankSnaps.filter((s) => s.exists && s.data().ownerId === friendUid).map((s) => s.data());
+    if (tanks.length === 0) throw new HttpsError("not-found", "친구 수조를 찾지 못했어요.");
+    const tank = tanks.find((t) => t.id === wantedTankId) || tanks[0];
+
+    if (firstToday) {
+      tx.set(userRef(uid), { friendVisits: { day, uids: [...fv.uids, friendUid] } }, { merge: true });
+    }
+    const visit = vSnap.exists ? vSnap.data() : null;
+    if (!visit) {
+      tx.set(vSnap.ref, { visitorUid: uid, day, firstAt: now, at: now, hearted: false, fed: false });
+    }
+
+    return {
+      response: {
+        friend: publicProfile(friendUid, owner),
+        tank: friendViewTank(tank, now),
+        tanks: tanks.map((t) => ({
+          id: t.id,
+          name: t.name,
+          environment: t.environment,
+          fishCount: (t.fish || []).length,
+        })),
+        today: { hearted: !!(visit && visit.hearted), fed: !!(visit && visit.fed) },
+        visitsToday: firstToday ? fv.uids.length + 1 : fv.uids.length,
+        visitLimit: FRIEND_VISIT_DAILY_LIMIT,
+        serverTime: now,
+      },
+      // 같은 친구가 하루에 몇 번을 들어와도 푸시는 첫 방문 한 번만 — 알림 폭탄 방지
+      push: visit ? null : { tokens: owner.fcmTokens, visitorName: publicProfile(uid, me).displayName },
+    };
+  });
+
+  if (result.push) {
+    await sendPushToUser(friendUid, result.push.tokens, {
+      notification: { title: "👋 친구가 놀러 왔어요", body: `${result.push.visitorName}님이 내 수조를 구경하고 있어요` },
+      // notifId 는 앱이 방문 기록으로 만드는 알림 id 와 같게 둬서, 푸시와 기록이 두 줄로 겹치지 않게 한다.
+      data: { type: "visit", emoji: "👋", tag: `visit_${uid}`, link: "/friends", notifId: `visit_${uid}_${day}` },
+      webpush: { fcmOptions: { link: "/" } },
+    });
+  }
+  return result.response;
+});
+
+/** 친구 수조에 하트 · 먹이. 친구마다 하루 1번씩이고, 그날 수조에 먼저 들어가 있어야 한다. */
+exports.friendInteract = onCall(async (request) => {
+  const uid = requireAuth(request);
+  const friendUid = readFriendUid(request, uid);
+  const action = request.data && request.data.action;
+  if (action !== "heart" && action !== "feed") throw new HttpsError("invalid-argument", "action 필요");
+  const tankId = request.data && typeof request.data.tankId === "string" ? request.data.tankId : null;
+  if (action === "feed" && !tankId) throw new HttpsError("invalid-argument", "tankId 필요");
+  const now = Date.now();
+  const day = kstDayKey(now);
+
+  return db.runTransaction(async (tx) => {
+    const refs = [friendshipRef(uid, friendUid), visitRef(friendUid, uid, day)];
+    if (action === "feed") refs.push(tankRef(tankId));
+    const [fSnap, vSnap, tSnap] = await tx.getAll(...refs);
+    assertFriends(fSnap);
+    // 오늘 방문 기록은 수조를 열 때(visitFriendTank) 생긴다. 없으면 화면을 거치지 않은 호출이다.
+    if (!vSnap.exists) throw new HttpsError("failed-precondition", "친구 수조에 먼저 들어가 주세요.");
+    const visit = vSnap.data();
+    const flag = action === "heart" ? "hearted" : "fed";
+    if (visit[flag]) {
+      throw new HttpsError(
+        "already-exists",
+        action === "heart" ? "오늘은 이미 하트를 보냈어요." : "오늘은 이미 먹이를 줬어요.",
+      );
+    }
+
+    let tank = null;
+    if (action === "feed") {
+      if (!tSnap.exists || tSnap.data().ownerId !== friendUid) {
+        throw new HttpsError("not-found", "수조를 찾지 못했어요.");
+      }
+      const data = tSnap.data();
+      const grown = withGrownFish(data.fish, now);
+      if (grown.length === 0) throw new HttpsError("failed-precondition", "아직 물고기가 없는 수조예요.");
+      // feedFish 와 같은 효과를 수조 전체에 주되, 성장 가속은 절반이고 진주 보상·청결도 감소는
+      // 없다. 남의 수조를 더럽히거나 남의 먹이로 내가 재화를 버는 구조를 만들지 않으려고.
+      const fish = grown.map((f) => {
+        const boosted = {
+          ...f,
+          feedCount: (f.feedCount || 0) + 1,
+          lastFedAt: now,
+          mood: "happy",
+          growthBoostSeconds: (f.growthBoostSeconds || 0) + FRIEND_FEED_BOOST_SECONDS,
+        };
+        return applyGrowthAdvance(boosted, now) || boosted;
+      });
+      tank = { ...data, fish, updatedAt: now };
+      tx.set(tSnap.ref, tank);
+    }
+    tx.update(vSnap.ref, { [flag]: true, [`${flag}At`]: now, at: now });
+
+    return {
+      today: {
+        hearted: action === "heart" || !!visit.hearted,
+        fed: action === "feed" || !!visit.fed,
+      },
+      ...(tank ? { tank: friendViewTank(tank, now) } : {}),
+      serverTime: now,
+    };
+  });
+});
+
+/** 내 수조에 다녀간 친구 기록(최신순). 앱이 이걸 받아 알림함에 넣는다. */
+exports.getVisitLog = onCall(async (request) => {
+  const uid = requireAuth(request);
+  const now = Date.now();
+  const col = db.collection(`users/${uid}/visits`);
+
+  // 오래된 기록 청소 — 이 컬렉션을 읽는 곳이 여기뿐이라 스케줄러를 따로 두지 않는다.
+  const stale = await col.where("at", "<", now - VISIT_LOG_TTL_MS).limit(100).get();
+  if (!stale.empty) {
+    const batch = db.batch();
+    stale.docs.forEach((d) => batch.delete(d.ref));
+    await batch.commit();
+  }
+
+  const snap = await col.orderBy("at", "desc").limit(VISIT_LOG_LIMIT).get();
+  const rows = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+  const visitorIds = [...new Set(rows.map((r) => r.visitorUid))];
+  const profiles = new Map();
+  if (visitorIds.length > 0) {
+    const userSnaps = await db.getAll(...visitorIds.map((id) => userRef(id)));
+    userSnaps.forEach((s) => {
+      if (s.exists) profiles.set(s.id, publicProfile(s.id, s.data()));
+    });
+  }
+
+  const visits = rows
+    .filter((r) => profiles.has(r.visitorUid))
+    .map((r) => {
+      const p = profiles.get(r.visitorUid);
+      return {
+        id: r.id,
+        visitor: { uid: p.uid, displayName: p.displayName, photoURL: p.photoURL },
+        firstAt: r.firstAt || 0,
+        heartedAt: r.heartedAt || 0,
+        fedAt: r.fedAt || 0,
+      };
+    });
+  return { visits, serverTime: now };
 });
 
 // ─── 회원 탈퇴 (계정 영구 삭제) ──────────────────────────────────────────────

@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { useUserStore } from '@/store/useUserStore';
 import { useModalStore } from '@/store/useModalStore';
 import { playSFX } from '@/services/audio';
@@ -12,6 +13,7 @@ import {
   removeFriend,
 } from '@/services/firebase/functions';
 import { useAsyncAction } from '@/hooks/useAsyncAction';
+import { friendErrorMessage as errorMessage } from '@/utils/friends';
 import { FriendProfile, FriendsOverview } from '@/types';
 
 const FRIEND_CODE_LENGTH = 8;
@@ -28,14 +30,6 @@ function formatLastActive(ms: number): string {
   if (day < 7) return `${day}일 전 접속`;
   if (day < 30) return `${Math.floor(day / 7)}주 전 접속`;
   return '한 달 넘게 미접속';
-}
-
-/** 서버 HttpsError 는 사용자에게 보여 줄 한국어 메시지를 담아 온다. 그 외는 일반 문구로. */
-function errorMessage(err: unknown, fallback: string): string {
-  const e = err as { code?: string; message?: string };
-  // functions/ 접두 코드는 서버가 의도해 던진 에러 — 메시지를 그대로 보여 준다.
-  if (e?.code?.startsWith('functions/') && e.code !== 'functions/internal' && e.message) return e.message;
-  return fallback;
 }
 
 function Avatar({ profile }: { profile: FriendProfile }) {
@@ -104,6 +98,7 @@ function ProfileRow({ profile, sub, children }: {
 }
 
 export default function FriendsPage() {
+  const navigate = useNavigate();
   const user = useUserStore(s => s.user);
   const cloud = isCloudUser();
   const [overview, setOverview] = useState<FriendsOverview | null>(null);
@@ -212,6 +207,19 @@ export default function FriendsPage() {
     }
   };
 
+  // 상한에 걸릴 게 뻔하면 수조 화면까지 가지 않고 여기서 알려 준다(최종 판정은 서버).
+  const handleVisit = (p: FriendProfile) => {
+    if (!overview) return;
+    const visited = overview.visitedToday.includes(p.uid);
+    if (!visited && overview.visitedToday.length >= overview.visitLimit) {
+      playSFX('error');
+      showToast(`오늘은 친구 수조를 ${overview.visitLimit}곳까지 볼 수 있어요`);
+      return;
+    }
+    playSFX('click');
+    navigate(`/friends/${encodeURIComponent(p.uid)}`);
+  };
+
   const busy = sending || accepting || removing;
 
   if (!cloud) {
@@ -277,7 +285,9 @@ export default function FriendsPage() {
               style={{
                 flex: 1, minWidth: 0, padding: '10px 12px', borderRadius: 8,
                 background: 'var(--color-bg-light)', border: '1px solid rgba(255,255,255,0.1)',
-                color: '#fff', fontSize: 16, letterSpacing: 2, fontFamily: 'monospace',
+                color: '#fff', fontSize: 16,
+                // 코드 글자 간격은 입력값에만 — 안내 문구(placeholder)까지 벌어지면 읽기 어렵다.
+                ...(codeInput ? { letterSpacing: 2, fontFamily: 'monospace' } : {}),
               }}
             />
             <button
@@ -305,7 +315,9 @@ export default function FriendsPage() {
           )}
 
           {/* 친구 목록 */}
-          <Section title={`친구 ${overview.friends.length}`} />
+          <Section title={overview.friends.length > 0
+            ? `친구 ${overview.friends.length} · 오늘 ${overview.visitedToday.length}/${overview.visitLimit}곳 방문`
+            : '친구 0'} />
           <div style={listBox}>
             {overview.friends.length === 0 ? (
               <p style={{ padding: '20px 16px', fontSize: 13, color: 'var(--color-text-secondary)', textAlign: 'center', lineHeight: 1.6 }}>
@@ -317,6 +329,13 @@ export default function FriendsPage() {
                 profile={p}
                 sub={`Lv.${p.level} · ${formatLastActive(p.lastActiveAt)}`}
               >
+                <button
+                  style={smallBtn(overview.visitedToday.includes(p.uid) ? 'ghost' : 'primary')}
+                  disabled={busy}
+                  onClick={() => handleVisit(p)}
+                >
+                  {overview.visitedToday.includes(p.uid) ? '다시 보기' : '놀러 가기'}
+                </button>
                 <button
                   style={{ ...smallBtn('ghost'), border: 'none', color: 'var(--color-text-secondary)', fontSize: 18, padding: '4px 8px' }}
                   disabled={busy}

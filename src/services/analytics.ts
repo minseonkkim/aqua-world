@@ -133,6 +133,7 @@ export const analytics = {
   /** result: pending(요청 보냄) | accepted(맞요청이라 바로 친구) */
   friendRequest: (result: 'pending' | 'accepted') => track('friend_request', { result }),
   friendAccept: () => track('friend_accept'),
+  friendInteract: (action: 'heart' | 'feed') => track('friend_interact', { action }),
   compendiumMilestoneClaim: (pct: number) =>
     track('compendium_milestone_claim', { pct }),
 };

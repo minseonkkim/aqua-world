@@ -147,6 +147,43 @@ export interface FriendsOverview {
   incoming: FriendProfile[];
   /** 내가 보낸 요청 */
   outgoing: FriendProfile[];
+  /** 오늘(KST) 이미 수조를 들른 친구 uid — 다시 들르는 건 하루 방문 상한에 세지 않는다 */
+  visitedToday: string[];
+  visitLimit: number;
+}
+
+/** 친구 수조 전환 버튼용 요약 */
+export interface FriendTankSummary {
+  id: string;
+  name: string;
+  environment: TankEnvironment;
+  fishCount: number;
+}
+
+/** 친구마다 하루 1번씩 할 수 있는 것 */
+export interface FriendInteractions {
+  hearted: boolean;
+  fed: boolean;
+}
+
+export interface FriendTankVisit {
+  friend: Omit<FriendProfile, 'since'>;
+  /** 지금 보고 있는 수조(꾸미기 프리셋 제외) */
+  tank: Tank;
+  tanks: FriendTankSummary[];
+  today: FriendInteractions;
+  /** 오늘 들른 서로 다른 친구 수 */
+  visitsToday: number;
+  visitLimit: number;
+}
+
+/** 내 수조에 다녀간 기록. 친구 한 명당 하루 한 줄이고, 하트·먹이는 한 시각이 없으면 0 */
+export interface VisitLogEntry {
+  id: string;
+  visitor: Pick<FriendProfile, 'uid' | 'displayName' | 'photoURL'>;
+  firstAt: number;
+  heartedAt: number;
+  fedAt: number;
 }
 
 // ==================== Shop ====================

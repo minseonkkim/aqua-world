@@ -5,7 +5,7 @@ import { useTankStore } from '@/store/useTankStore';
 import { syncServerClock } from '@/services/clock';
 import {
   User, Tank, EggTier, Fish, FishGrowthStage, TankDecoration, DecorationPreset, TankEnvironment,
-  FriendProfile, FriendsOverview,
+  FriendProfile, FriendsOverview, FriendTankVisit, FriendInteractions, VisitLogEntry,
 } from '@/types';
 
 /**
@@ -267,6 +267,15 @@ export const sendFriendRequest = callSocial<
 export const acceptFriendRequest = callSocial<{ uid: string }, { ok: boolean }>('acceptFriendRequest');
 /** 친구 삭제 · 받은 요청 거절 · 보낸 요청 취소 */
 export const removeFriend = callSocial<{ uid: string }, { ok: boolean }>('removeFriend');
+/** 친구 수조 보기(하루 방문 상한 적용). tankId 를 빼면 첫 수조 */
+export const visitFriendTank = callSocial<{ uid: string; tankId?: string }, FriendTankVisit>('visitFriendTank');
+/** 친구 수조에 하트 · 먹이(친구마다 하루 1번씩). 먹이를 주면 바뀐 수조가 같이 온다 */
+export const friendInteract = callSocial<
+  { uid: string; action: 'heart' | 'feed'; tankId?: string },
+  { today: FriendInteractions; tank?: Tank }
+>('friendInteract');
+/** 내 수조에 다녀간 친구 기록(최신순) */
+export const getVisitLog = callSocial<void, { visits: VisitLogEntry[]; serverTime: number }>('getVisitLog');
 
 // ─── 회원 탈퇴 ─────────────────────────────────────────────────────────────
 // 서버에서 user 문서 + 소유 tanks + Auth 계정까지 영구 삭제한다.
