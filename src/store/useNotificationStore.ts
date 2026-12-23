@@ -3,7 +3,7 @@ import { persist } from 'zustand/middleware';
 import { playSFX } from '@/services/audio';
 import { useUserStore } from './useUserStore';
 
-export type NotificationType = 'growth' | 'hatch' | 'daily' | 'reengage';
+export type NotificationType = 'growth' | 'hatch' | 'daily' | 'reengage' | 'visit' | 'invite';
 
 export interface AppNotification {
   id: string; // 고유 + 중복 방지 키
@@ -31,8 +31,15 @@ interface NotificationState {
 
   /** 활성 유저 전환. 해당 유저의 알림함을 노출한다(내부용 — 유저 스토어 구독이 호출). */
   _switchUser: (uid: string | null) => void;
-  /** 같은 id가 이미 있으면 무시. 최신순으로 앞에 추가하고 최대 개수로 잘라낸다. */
-  push: (n: Omit<AppNotification, 'createdAt' | 'read'>) => void;
+  /**
+   * 같은 id가 이미 있으면 무시. 최신순으로 앞에 추가하고 최대 개수로 잘라낸다. 추가했으면 true.
+   * 서버 기록을 옮겨 담을 때는 createdAt 으로 실제 일어난 시각을, silent 로 효과음 생략을 준다
+   * (여러 건을 한꺼번에 넣을 때 소리가 겹치지 않게).
+   */
+  push: (
+    n: Omit<AppNotification, 'createdAt' | 'read'>,
+    opts?: { createdAt?: number; silent?: boolean },
+  ) => boolean;
   markAllRead: () => void;
   remove: (id: string) => void;
   clearAll: () => void;
@@ -51,15 +58,16 @@ export const useNotificationStore = create<NotificationState>()(
       _switchUser: uid =>
         set(state => ({ activeUserId: uid, notifications: listFor(state.byUser, uid) })),
 
-      push: n => {
+      push: (n, opts) => {
         const { activeUserId, byUser } = get();
-        if (!activeUserId) return; // 활성 유저가 없으면(로그아웃 등) 적재할 대상이 없다
+        if (!activeUserId) return false; // 활성 유저가 없으면(로그아웃 등) 적재할 대상이 없다
         const current = byUser[activeUserId] ?? [];
-        if (current.some(x => x.id === n.id)) return;
-        const entry: AppNotification = { ...n, createdAt: Date.now(), read: false };
+        if (current.some(x => x.id === n.id)) return false;
+        const entry: AppNotification = { ...n, createdAt: opts?.createdAt ?? Date.now(), read: false };
         const next = [entry, ...current].slice(0, MAX_NOTIFICATIONS);
         set({ byUser: { ...byUser, [activeUserId]: next }, notifications: next });
-        playSFX('notify');
+        if (!opts?.silent) playSFX('notify');
+        return true;
       },
 
       markAllRead: () => {

@@ -8,7 +8,7 @@ import {
 } from 'firebase/messaging';
 import { httpsCallable } from 'firebase/functions';
 import { app, functions, firebaseConfig, vapidKey, isConfigured } from './config';
-import { useNotificationStore } from '@/store/useNotificationStore';
+import { useNotificationStore, type NotificationType } from '@/store/useNotificationStore';
 import { isNative } from '@/services/platform';
 import type { PluginListenerHandle } from '@capacitor/core';
 
@@ -238,8 +238,9 @@ export function listenForeground(): void {
     const n = payload.notification;
     if (!n) return;
     useNotificationStore.getState().push({
-      id: `push_${payload.messageId ?? Date.now()}`,
-      type: (payload.data?.type as 'growth' | 'hatch' | 'daily' | 'reengage') ?? 'hatch',
+      // notifId 가 오면(친구 방문 등) 앱이 서버 기록으로 만드는 알림과 같은 id 라 두 줄로 겹치지 않는다
+      id: payload.data?.notifId ?? `push_${payload.messageId ?? Date.now()}`,
+      type: (payload.data?.type as NotificationType) ?? 'hatch',
       emoji: payload.data?.emoji ?? '🔔',
       title: n.title ?? 'AquaWorld',
       body: n.body ?? undefined,
@@ -255,8 +256,8 @@ function attachNativeListeners(): void {
     Plugin.addListener('pushNotificationReceived', notification => {
       const data = (notification.data ?? {}) as Record<string, string | undefined>;
       useNotificationStore.getState().push({
-        id: `push_${notification.id ?? Date.now()}`,
-        type: (data.type as 'growth' | 'hatch' | 'daily' | 'reengage') ?? 'hatch',
+        id: data.notifId ?? `push_${notification.id ?? Date.now()}`,
+        type: (data.type as NotificationType) ?? 'hatch',
         emoji: data.emoji ?? '🔔',
         title: notification.title ?? 'AquaWorld',
         body: notification.body ?? undefined,

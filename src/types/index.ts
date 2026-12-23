@@ -115,10 +115,101 @@ export interface User {
   tutorialStep?: number;
   /** 데코 인벤토리: modelId → 보유 수량 */
   decorationInventory?: Record<string, number>;
-  /** 청구 완료한 도감 마일스톤(%) 목록 */
+  /** 청구 완료한 도감 마일스톤(%) 목록 — 1페이지(시작의 바다) 트랙 */
   claimedCompendiumMilestones?: number[];
+  /** 청구 완료한 도감 마일스톤(%) 목록 — 2페이지(미지의 바다) 트랙 */
+  claimedCompendiumMilestones2?: number[];
   /** 광고 보상 일일 카운터: type → { YYYYMMDD: 사용횟수 }. 남은 횟수 표시에 사용. */
   adWatchCounters?: Record<string, Record<string, number>>;
+  /** 친구 코드(8자리). 처음 친구 탭을 열 때 서버가 발급한다. 초대 코드로도 쓴다 */
+  friendCode?: string;
+  /** 나를 초대한 사람 uid. 초대 코드를 넣은 뒤에만 있다 */
+  invitedBy?: string;
+  /** 내 초대로 들어온 사람 수 */
+  inviteCount?: number;
+}
+
+// ==================== Friends ====================
+
+/** 친구 목록·요청에 보이는 상대 정보 — 서버가 공개 필드만 골라 보낸다 */
+export interface FriendProfile {
+  uid: string;
+  displayName: string;
+  photoURL: string | null;
+  level: number;
+  /** 마지막으로 앱을 연 시각(ms). 0 이면 알 수 없음 */
+  lastActiveAt: number;
+  speciesCount: number;
+  /** 친구가 된 시각, 요청이면 요청한 시각(ms) */
+  since: number;
+}
+
+export interface FriendsOverview {
+  friendCode: string;
+  friends: FriendProfile[];
+  /** 나에게 온 요청 */
+  incoming: FriendProfile[];
+  /** 내가 보낸 요청 */
+  outgoing: FriendProfile[];
+  /** 오늘(KST) 이미 수조를 들른 친구 uid — 다시 들르는 건 하루 방문 상한에 세지 않는다 */
+  visitedToday: string[];
+  visitLimit: number;
+  /** 내가 차단한 사용자(최근 차단 순) */
+  blocked: BlockedUser[];
+  invite: InviteStatus;
+}
+
+export interface BlockedUser {
+  uid: string;
+  displayName: string;
+  photoURL: string | null;
+  blockedAt: number;
+}
+
+export interface InviteStatus {
+  /** 내 초대로 들어온 사람 수 */
+  count: number;
+  /** 초대한 쪽이 보상을 받는 최대 인원 */
+  rewardMax: number;
+  /** 내가 아직 초대 코드를 넣을 수 있으면 그 마감 시각(ms), 아니면 0 */
+  redeemDeadline: number;
+}
+
+/** 신고 사유 — 서버 REPORT_REASONS 와 같게 */
+export type ReportReason = 'nickname' | 'harassment' | 'spam' | 'other';
+
+/** 친구 수조 전환 버튼용 요약 */
+export interface FriendTankSummary {
+  id: string;
+  name: string;
+  environment: TankEnvironment;
+  fishCount: number;
+}
+
+/** 친구마다 하루 1번씩 할 수 있는 것 */
+export interface FriendInteractions {
+  hearted: boolean;
+  fed: boolean;
+}
+
+export interface FriendTankVisit {
+  friend: Omit<FriendProfile, 'since'>;
+  /** 지금 보고 있는 수조(꾸미기 프리셋 제외) */
+  tank: Tank;
+  tanks: FriendTankSummary[];
+  today: FriendInteractions;
+  /** 오늘 들른 서로 다른 친구 수 */
+  visitsToday: number;
+  visitLimit: number;
+}
+
+/** 내 수조에 다녀간 기록. 친구 한 명당 하루 한 줄이고, 하트·먹이는 한 시각이 없으면 0 */
+export interface VisitLogEntry {
+  id: string;
+  visitor: Pick<FriendProfile, 'uid' | 'displayName' | 'photoURL'>;
+  firstAt: number;
+  heartedAt: number;
+  fedAt: number;
 }
 
 // ==================== Shop ====================

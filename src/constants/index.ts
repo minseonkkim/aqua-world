@@ -103,13 +103,19 @@ export const CURRENCY = {
 };
 
 // ==================== 수조 환경 ====================
+// emoji·preview 는 테마 선택 UI 용. preview 는 TankScene ENV 의 물색→배경색을 CSS 로 옮긴 것 —
+// TankScene 에서 import 하면 three.js 체인이 첫 번들에 딸려 들어와 여기 중복 정의한다.
+// unlockLevel 은 레벨 시스템 미완성(경험치 미지급)으로 아직 게이팅에 쓰지 않는다.
 
-export const TANK_ENVIRONMENTS: Record<TankEnvironment, { name: string; unlockLevel: number }> = {
-  coral_reef: { name: '산호초', unlockLevel: 1 },
-  deep_sea: { name: '심해', unlockLevel: 5 },
-  korean_river: { name: '한국 강', unlockLevel: 10 },
-  amazon: { name: '아마존', unlockLevel: 15 },
-  space: { name: '우주', unlockLevel: 20 },
+export const TANK_ENVIRONMENTS: Record<
+  TankEnvironment,
+  { name: string; emoji: string; preview: string; unlockLevel: number }
+> = {
+  coral_reef: { name: '산호초', emoji: '🪸', preview: 'linear-gradient(135deg, #006994 0%, #001a33 100%)', unlockLevel: 1 },
+  deep_sea: { name: '심해', emoji: '🌊', preview: 'linear-gradient(135deg, #001133 0%, #000511 100%)', unlockLevel: 5 },
+  korean_river: { name: '한국 강', emoji: '🏞️', preview: 'linear-gradient(135deg, #3a6b3a 0%, #0d1f0d 100%)', unlockLevel: 10 },
+  amazon: { name: '아마존', emoji: '🌿', preview: 'linear-gradient(135deg, #1a4a2e 0%, #0a1a10 100%)', unlockLevel: 15 },
+  space: { name: '우주', emoji: '🌌', preview: 'linear-gradient(135deg, #0d0d2b 0%, #000008 100%)', unlockLevel: 20 },
 };
 
 // ==================== 수조 수용량(마릿수 상한) ====================
@@ -133,6 +139,13 @@ export function getTankScale(capacityLevel?: number): number {
   const lvl = Math.max(0, Math.min(TANK_MAX_CAPACITY_LEVEL, capacityLevel ?? 0));
   return TANK_SCALE_BY_LEVEL[lvl];
 }
+
+// ==================== 멀티 수조 ====================
+// 추가 수조 구매 비용(Pearl): [2번째, 3번째]. 서버 gameData.js 와 일치시킬 것.
+// 새 수조는 마릿수 +8(기본 수용량)에 하루 무료 먹이 +2회(computeFeedMaxPerDay)가 딸려 오므로
+// 확장 최종 단계(1200)보다 비싸게 책정했다.
+export const TANK_MAX_COUNT = 3;
+export const TANK_PURCHASE_COST_PEARL = [1000, 3000] as const;
 
 // ==================== 일일 로그인 보상 (7일) ====================
 
@@ -218,6 +231,27 @@ export const COMPENDIUM_REWARDS: Record<number, CompendiumReward> = {
   100: { type: 'egg', tier: 'legendary' },
 };
 
+// 2페이지(미지의 바다) 전용 마일스톤 보상 — 후반 콘텐츠라 1페이지보다 상향.
+// 서버 gameData.js COMPENDIUM_REWARDS_PAGE2 와 일치시킬 것.
+export const COMPENDIUM_REWARDS_PAGE2: Record<number, CompendiumReward> = {
+  10: { type: 'pearl', amount: 200 },
+  20: { type: 'egg', tier: 'rare' },
+  30: { type: 'pearl', amount: 400 },
+  40: { type: 'star_coral', amount: 30 },
+  50: { type: 'egg', tier: 'rare' },
+  60: { type: 'pearl', amount: 600 },
+  70: { type: 'star_coral', amount: 60 },
+  80: { type: 'egg', tier: 'rare' },
+  90: { type: 'pearl', amount: 1000 },
+  100: { type: 'egg', tier: 'legendary' },
+};
+
+/** 도감 페이지 인덱스(0-based) → 마일스톤 보상 테이블 */
+export const COMPENDIUM_REWARDS_BY_PAGE: Record<number, CompendiumReward>[] = [
+  COMPENDIUM_REWARDS,
+  COMPENDIUM_REWARDS_PAGE2,
+];
+
 // ==================== 가챠: 알 등급별 희귀도 풀 ====================
 
 export const RARITY_BY_EGG: Record<EggTier, FishRarity[]> = {
@@ -226,12 +260,47 @@ export const RARITY_BY_EGG: Record<EggTier, FishRarity[]> = {
   legendary: ['epic','epic','epic','epic','epic','legendary','legendary','legendary','legendary','legendary'],
 };
 
-export const SPECIES_BY_RARITY: Record<FishRarity, string[]> = {
+// ==================== 종 세대(도감 페이지) ====================
+// 1세대: 출시 10종 (도감 1페이지). 2세대: v1.1.0 신규 10종 (도감 2페이지).
+// 2세대는 1세대 도감을 전부 모아야 해금된다 — 해금 전에는 가챠·번식 풀에서 제외.
+// 서버 functions/gameData.js 와 일치시킬 것.
+
+export const GEN1_SPECIES_BY_RARITY: Record<FishRarity, string[]> = {
   common:    ['clownfish', 'guppy', 'goldfish', 'seahorse', 'zebrafish'],
   rare:      ['betta', 'angelfish', 'mandarin_fish'],
   epic:      ['leafy_sea_dragon'],
   legendary: ['coelacanth'],
 };
+
+export const GEN2_SPECIES_BY_RARITY: Record<FishRarity, string[]> = {
+  common:    ['neon_tetra', 'butterflyfish', 'pufferfish'],
+  rare:      ['blue_tang', 'discus', 'koi'],
+  epic:      ['lionfish', 'anglerfish'],
+  legendary: ['arowana', 'oarfish'],
+};
+
+/** 전체 종 풀 — rarity 역추적 등 조회용. 가챠 추첨에는 getGachaPool 을 쓸 것. */
+export const SPECIES_BY_RARITY: Record<FishRarity, string[]> = {
+  common:    [...GEN1_SPECIES_BY_RARITY.common,    ...GEN2_SPECIES_BY_RARITY.common],
+  rare:      [...GEN1_SPECIES_BY_RARITY.rare,      ...GEN2_SPECIES_BY_RARITY.rare],
+  epic:      [...GEN1_SPECIES_BY_RARITY.epic,      ...GEN2_SPECIES_BY_RARITY.epic],
+  legendary: [...GEN1_SPECIES_BY_RARITY.legendary, ...GEN2_SPECIES_BY_RARITY.legendary],
+};
+
+export const GEN1_SPECIES_IDS = Object.values(GEN1_SPECIES_BY_RARITY).flat();
+export const GEN2_SPECIES_IDS = Object.values(GEN2_SPECIES_BY_RARITY).flat();
+
+/** 2세대 해금 여부 — 1세대(출시 10종) 도감을 전부 모았는가 */
+export function isGen2Unlocked(collectedSpecies: string[]): boolean {
+  return GEN1_SPECIES_IDS.every(id => collectedSpecies.includes(id));
+}
+
+/** 가챠 추첨 풀: 2세대 해금 전에는 1세대만 나온다 */
+export function getGachaPool(rarity: FishRarity, collectedSpecies: string[]): string[] {
+  return isGen2Unlocked(collectedSpecies)
+    ? SPECIES_BY_RARITY[rarity]
+    : GEN1_SPECIES_BY_RARITY[rarity];
+}
 
 // ==================== 번식(짝짓기) ====================
 // 같은 종 성어 2마리를 짝지어 알을 얻는다. 부모는 사라지지 않고 각자 쿨다운에 들어가며,
@@ -274,12 +343,13 @@ export function getSpeciesRarity(speciesId: string): FishRarity {
 /**
  * 번식 알의 부화 종을 추첨한다. 기본은 부모와 같은 종이고,
  * BREED_UPGRADE_RATE 확률로 한 단계 상위 등급 풀에서 뽑는다(상위 등급이 있을 때만).
+ * 상위 등급 풀도 2세대 해금 여부를 따른다(해금 전에는 1세대만).
  * 클라(게스트)·서버 모두 동일 규칙을 사용한다.
  */
-export function rollBreedingSpecies(parentSpeciesId: string): string {
+export function rollBreedingSpecies(parentSpeciesId: string, collectedSpecies: string[]): string {
   const upgraded = NEXT_RARITY[getSpeciesRarity(parentSpeciesId)];
   if (upgraded && Math.random() < BREED_UPGRADE_RATE) {
-    const pool = SPECIES_BY_RARITY[upgraded];
+    const pool = getGachaPool(upgraded, collectedSpecies);
     if (pool && pool.length) return pool[Math.floor(Math.random() * pool.length)];
   }
   return parentSpeciesId;
