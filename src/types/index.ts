@@ -121,8 +121,12 @@ export interface User {
   claimedCompendiumMilestones2?: number[];
   /** 광고 보상 일일 카운터: type → { YYYYMMDD: 사용횟수 }. 남은 횟수 표시에 사용. */
   adWatchCounters?: Record<string, Record<string, number>>;
-  /** 친구 코드(8자리). 처음 친구 탭을 열 때 서버가 발급한다 */
+  /** 친구 코드(8자리). 처음 친구 탭을 열 때 서버가 발급한다. 초대 코드로도 쓴다 */
   friendCode?: string;
+  /** 나를 초대한 사람 uid. 초대 코드를 넣은 뒤에만 있다 */
+  invitedBy?: string;
+  /** 내 초대로 들어온 사람 수 */
+  inviteCount?: number;
 }
 
 // ==================== Friends ====================
@@ -150,7 +154,29 @@ export interface FriendsOverview {
   /** 오늘(KST) 이미 수조를 들른 친구 uid — 다시 들르는 건 하루 방문 상한에 세지 않는다 */
   visitedToday: string[];
   visitLimit: number;
+  /** 내가 차단한 사용자(최근 차단 순) */
+  blocked: BlockedUser[];
+  invite: InviteStatus;
 }
+
+export interface BlockedUser {
+  uid: string;
+  displayName: string;
+  photoURL: string | null;
+  blockedAt: number;
+}
+
+export interface InviteStatus {
+  /** 내 초대로 들어온 사람 수 */
+  count: number;
+  /** 초대한 쪽이 보상을 받는 최대 인원 */
+  rewardMax: number;
+  /** 내가 아직 초대 코드를 넣을 수 있으면 그 마감 시각(ms), 아니면 0 */
+  redeemDeadline: number;
+}
+
+/** 신고 사유 — 서버 REPORT_REASONS 와 같게 */
+export type ReportReason = 'nickname' | 'harassment' | 'spam' | 'other';
 
 /** 친구 수조 전환 버튼용 요약 */
 export interface FriendTankSummary {

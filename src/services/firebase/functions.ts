@@ -5,7 +5,7 @@ import { useTankStore } from '@/store/useTankStore';
 import { syncServerClock } from '@/services/clock';
 import {
   User, Tank, EggTier, Fish, FishGrowthStage, TankDecoration, DecorationPreset, TankEnvironment,
-  FriendProfile, FriendsOverview, FriendTankVisit, FriendInteractions, VisitLogEntry,
+  FriendProfile, FriendsOverview, FriendTankVisit, FriendInteractions, VisitLogEntry, ReportReason,
 } from '@/types';
 
 /**
@@ -276,6 +276,17 @@ export const friendInteract = callSocial<
 >('friendInteract');
 /** 내 수조에 다녀간 친구 기록(최신순) */
 export const getVisitLog = callSocial<void, { visits: VisitLogEntry[]; serverTime: number }>('getVisitLog');
+/** 친구 삭제 + 차단. report 를 주면 신고도 같이 남는다 */
+export const blockUser = callSocial<
+  { uid: string; report?: { reason: ReportReason; detail?: string } },
+  { ok: boolean }
+>('blockUser');
+export const unblockUser = callSocial<{ uid: string }, { ok: boolean }>('unblockUser');
+/** 초대 코드 넣기(가입 7일 안, 1번). 희귀 알이 들어간 내 user 를 스토어에 바로 반영한다 */
+export const redeemInvite = call<
+  { code: string },
+  { user: User; friend: Omit<FriendProfile, 'since'>; friended: boolean; serverTime: number }
+>('redeemInvite');
 
 // ─── 회원 탈퇴 ─────────────────────────────────────────────────────────────
 // 서버에서 user 문서 + 소유 tanks + Auth 계정까지 영구 삭제한다.

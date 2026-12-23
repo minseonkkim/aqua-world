@@ -134,6 +134,10 @@ export const analytics = {
   friendRequest: (result: 'pending' | 'accepted') => track('friend_request', { result }),
   friendAccept: () => track('friend_accept'),
   friendInteract: (action: 'heart' | 'feed') => track('friend_interact', { action }),
+  /** report: 신고까지 같이 했는지 */
+  friendBlock: (report: boolean) => track('friend_block', { report }),
+  inviteShare: (result: 'shared' | 'copied' | 'cancelled' | 'failed') => track('invite_share', { result }),
+  inviteRedeem: () => track('invite_redeem'),
   compendiumMilestoneClaim: (pct: number) =>
     track('compendium_milestone_claim', { pct }),
 };

@@ -11,10 +11,13 @@ import {
   sendFriendRequest,
   acceptFriendRequest,
   removeFriend,
+  blockUser,
+  unblockUser,
+  redeemInvite,
 } from '@/services/firebase/functions';
 import { useAsyncAction } from '@/hooks/useAsyncAction';
-import { friendErrorMessage as errorMessage } from '@/utils/friends';
-import { FriendProfile, FriendsOverview } from '@/types';
+import { friendErrorMessage as errorMessage, inviteLink, shareInvite } from '@/utils/friends';
+import { BlockedUser, FriendProfile, FriendsOverview, ReportReason } from '@/types';
 
 const FRIEND_CODE_LENGTH = 8;
 
@@ -32,7 +35,10 @@ function formatLastActive(ms: number): string {
   return '한 달 넘게 미접속';
 }
 
-function Avatar({ profile }: { profile: FriendProfile }) {
+/** 목록 한 줄에 필요한 최소 정보 — 친구·요청·차단 목록이 같이 쓴다 */
+type RowProfile = Pick<FriendProfile, 'displayName' | 'photoURL'>;
+
+function Avatar({ profile }: { profile: RowProfile }) {
   const [broken, setBroken] = useState(false);
   const size = 40;
   if (profile.photoURL && !broken) {
@@ -75,8 +81,69 @@ const smallBtn = (variant: 'primary' | 'ghost'): React.CSSProperties => ({
   color: '#fff', cursor: 'pointer',
 });
 
+const moreBtn: React.CSSProperties = {
+  ...smallBtn('ghost'), border: 'none', color: 'var(--color-text-secondary)', fontSize: 18, padding: '4px 8px',
+};
+
+const codeInputStyle = (value: string): React.CSSProperties => ({
+  flex: 1, minWidth: 0, padding: '10px 12px', borderRadius: 8,
+  background: 'var(--color-bg-light)', border: '1px solid rgba(255,255,255,0.1)',
+  color: '#fff', fontSize: 16,
+  // 코드 글자 간격은 입력값에만 — 안내 문구(placeholder)까지 벌어지면 읽기 어렵다.
+  ...(value ? { letterSpacing: 2, fontFamily: 'monospace' } : {}),
+});
+
+const REPORT_REASONS: { id: ReportReason; label: string }[] = [
+  { id: 'nickname', label: '부적절한 닉네임·프로필 사진' },
+  { id: 'harassment', label: '괴롭힘·불쾌한 행동' },
+  { id: 'spam', label: '스팸·반복 요청' },
+  { id: 'other', label: '기타' },
+];
+
+/** 화면 아래에서 올라오는 선택지 목록. 바깥을 누르면 닫힌다. */
+function ActionSheet({ title, options, onClose }: {
+  title: string;
+  options: { label: string; danger?: boolean; onSelect: () => void }[];
+  onClose: () => void;
+}) {
+  return (
+    <div
+      onClick={onClose}
+      style={{
+        position: 'fixed', inset: 0, zIndex: 200, background: 'rgba(0,0,0,0.55)',
+        display: 'flex', alignItems: 'flex-end', justifyContent: 'center',
+      }}
+    >
+      <div
+        onClick={e => e.stopPropagation()}
+        style={{
+          width: '100%', maxWidth: 480, background: 'var(--color-surface)',
+          borderRadius: '16px 16px 0 0', padding: '12px 12px calc(12px + var(--safe-bottom, 0px))',
+        }}
+      >
+        <p style={{ fontSize: 13, color: 'var(--color-text-secondary)', textAlign: 'center', padding: '6px 0 10px' }}>
+          {title}
+        </p>
+        {[...options, { label: '닫기', onSelect: onClose }].map(o => (
+          <button
+            key={o.label}
+            onClick={o.onSelect}
+            style={{
+              display: 'block', width: '100%', padding: '14px 0', fontSize: 15, fontWeight: 600,
+              borderTop: '1px solid rgba(255,255,255,0.06)',
+              color: 'danger' in o && o.danger ? 'var(--color-error)' : '#fff',
+            }}
+          >
+            {o.label}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 function ProfileRow({ profile, sub, children }: {
-  profile: FriendProfile;
+  profile: RowProfile;
   sub: string;
   children?: React.ReactNode;
 }) {
@@ -104,7 +171,11 @@ export default function FriendsPage() {
   const [overview, setOverview] = useState<FriendsOverview | null>(null);
   const [loadError, setLoadError] = useState(false);
   const [codeInput, setCodeInput] = useState('');
+  const [inviteInput, setInviteInput] = useState('');
   const [toast, setToast] = useState('');
+  // ⋯ 메뉴: 친구면 삭제·차단·신고, 받은 요청이면 차단·신고. 신고는 사유 고르기로 한 번 더 들어간다.
+  const [menu, setMenu] = useState<{ profile: FriendProfile; kind: 'friend' | 'incoming' } | null>(null);
+  const [reportTarget, setReportTarget] = useState<FriendProfile | null>(null);
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -207,6 +278,83 @@ export default function FriendsPage() {
     }
   };
 
+  // 차단은 친구 삭제를 겸한다. report 가 있으면 신고까지 한 번에 남긴다.
+  const [handleBlock, blocking] = useAsyncAction(async (p: FriendProfile, reason?: ReportReason) => {
+    const ok = await useModalStore.getState().confirm({
+      emoji: reason ? '🚨' : '🚫',
+      title: reason ? '신고하고 차단' : '차단',
+      message: `${p.displayName}님을 ${reason ? '신고하고 ' : ''}차단할까요?\n친구에서 삭제되고, 서로 친구 요청을 보낼 수 없어요.\n차단은 이 화면 맨 아래에서 풀 수 있어요.`,
+      confirmText: reason ? '신고하고 차단' : '차단',
+      tone: 'danger',
+    });
+    if (!ok) return;
+    try {
+      await blockUser({ uid: p.uid, ...(reason ? { report: { reason } } : {}) });
+      playSFX('click');
+      analytics.friendBlock(!!reason);
+      showToast(reason ? '신고를 접수하고 차단했어요' : '차단했어요');
+    } catch (err) {
+      playSFX('error');
+      showToast(errorMessage(err, '처리하지 못했어요 — 다시 시도해주세요'));
+    }
+    await load();
+  });
+
+  const [handleUnblock, unblocking] = useAsyncAction(async (b: BlockedUser) => {
+    try {
+      await unblockUser({ uid: b.uid });
+      playSFX('click');
+      showToast(`${b.displayName}님 차단을 풀었어요`);
+    } catch (err) {
+      playSFX('error');
+      showToast(errorMessage(err, '처리하지 못했어요 — 다시 시도해주세요'));
+    }
+    await load();
+  });
+
+  const [handleShareInvite, sharingInvite] = useAsyncAction(async () => {
+    if (!overview) return;
+    playSFX('click');
+    const result = await shareInvite(overview.friendCode);
+    analytics.inviteShare(result);
+    if (result === 'copied') showToast('📋 초대 링크를 복사했어요');
+    else if (result === 'failed') {
+      // 공유도 복사도 안 되는 환경 — 링크를 보여 줘서 직접 옮기게 한다(코드 복사 실패 때와 같은 방식).
+      await useModalStore.getState().alert({
+        emoji: '📨',
+        title: '초대 링크',
+        message: inviteLink(overview.friendCode),
+        tone: 'info',
+      });
+    }
+  });
+
+  const [handleRedeem, redeeming] = useAsyncAction(async () => {
+    const code = inviteInput.toUpperCase().replace(/[\s-]/g, '');
+    if (code.length !== FRIEND_CODE_LENGTH) {
+      showToast(`초대 코드는 ${FRIEND_CODE_LENGTH}자리예요`);
+      return;
+    }
+    try {
+      const res = await redeemInvite({ code });
+      playSFX('reward');
+      analytics.inviteRedeem();
+      setInviteInput('');
+      await useModalStore.getState().alert({
+        emoji: '🎁',
+        title: '초대 보상',
+        message: res.friended
+          ? `희귀 알을 받았어요! ${res.friend.displayName}님과 친구가 됐어요.\n알은 수조 화면 인큐베이터에 있어요.`
+          : '희귀 알을 받았어요! 알은 수조 화면 인큐베이터에 있어요.',
+        tone: 'info',
+      });
+    } catch (err) {
+      playSFX('error');
+      showToast(errorMessage(err, '코드를 넣지 못했어요 — 다시 시도해주세요'));
+    }
+    await load();
+  });
+
   // 상한에 걸릴 게 뻔하면 수조 화면까지 가지 않고 여기서 알려 준다(최종 판정은 서버).
   const handleVisit = (p: FriendProfile) => {
     if (!overview) return;
@@ -220,7 +368,10 @@ export default function FriendsPage() {
     navigate(`/friends/${encodeURIComponent(p.uid)}`);
   };
 
-  const busy = sending || accepting || removing;
+  const busy = sending || accepting || removing || blocking || unblocking || redeeming;
+  const inviteDaysLeft = overview && overview.invite.redeemDeadline > 0
+    ? Math.max(1, Math.ceil((overview.invite.redeemDeadline - serverNow()) / 86_400_000))
+    : 0;
 
   if (!cloud) {
     return (
@@ -270,6 +421,56 @@ export default function FriendsPage() {
             <button style={smallBtn('ghost')} onClick={() => void handleCopyCode()}>📋 복사</button>
           </div>
 
+          {/* 친구 초대 — 내 코드가 곧 초대 코드 */}
+          <div style={{ ...listBox, marginTop: 8, padding: 16, display: 'flex', alignItems: 'center', gap: 12 }}>
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div style={{ fontWeight: 600, fontSize: 14 }}>🥚 친구 초대하고 희귀 알 받기</div>
+              <div style={{ fontSize: 12, color: 'var(--color-text-secondary)', marginTop: 4, lineHeight: 1.5 }}>
+                새로 가입한 친구가 7일 안에 내 코드를 넣으면 둘 다 받아요
+                <br />초대 {overview.invite.count}명 · 보상 {Math.min(overview.invite.count, overview.invite.rewardMax)}/{overview.invite.rewardMax}
+              </div>
+            </div>
+            <button
+              style={{ ...smallBtn('primary'), opacity: sharingInvite ? 0.5 : 1 }}
+              disabled={sharingInvite}
+              onClick={handleShareInvite}
+            >
+              📨 초대하기
+            </button>
+          </div>
+
+          {/* 초대 코드 넣기 — 가입 7일 안, 아직 안 넣은 사람만 */}
+          {inviteDaysLeft > 0 && (
+            <>
+              <Section title={`초대받았나요? · ${inviteDaysLeft}일 남음`} />
+              <div style={{ ...listBox, padding: 12 }}>
+                <p style={{ fontSize: 12, color: 'var(--color-text-secondary)', margin: '0 4px 8px', lineHeight: 1.5 }}>
+                  초대해 준 친구의 코드를 넣으면 둘 다 희귀 알을 받고 바로 친구가 돼요. 한 번만 넣을 수 있어요.
+                </p>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <input
+                    value={inviteInput}
+                    onChange={e => setInviteInput(e.target.value.toUpperCase())}
+                    onKeyDown={e => { if (e.key === 'Enter') handleRedeem(); }}
+                    placeholder="초대 코드 8자리"
+                    maxLength={FRIEND_CODE_LENGTH + 2}
+                    autoCapitalize="characters"
+                    autoComplete="off"
+                    spellCheck={false}
+                    style={codeInputStyle(inviteInput)}
+                  />
+                  <button
+                    style={{ ...smallBtn('primary'), padding: '10px 16px', opacity: busy ? 0.5 : 1 }}
+                    disabled={busy}
+                    onClick={handleRedeem}
+                  >
+                    받기
+                  </button>
+                </div>
+              </div>
+            </>
+          )}
+
           {/* 친구 추가 */}
           <Section title="친구 추가" />
           <div style={{ ...listBox, padding: 12, display: 'flex', gap: 8 }}>
@@ -282,13 +483,7 @@ export default function FriendsPage() {
               autoCapitalize="characters"
               autoComplete="off"
               spellCheck={false}
-              style={{
-                flex: 1, minWidth: 0, padding: '10px 12px', borderRadius: 8,
-                background: 'var(--color-bg-light)', border: '1px solid rgba(255,255,255,0.1)',
-                color: '#fff', fontSize: 16,
-                // 코드 글자 간격은 입력값에만 — 안내 문구(placeholder)까지 벌어지면 읽기 어렵다.
-                ...(codeInput ? { letterSpacing: 2, fontFamily: 'monospace' } : {}),
-              }}
+              style={codeInputStyle(codeInput)}
             />
             <button
               style={{ ...smallBtn('primary'), padding: '10px 16px', opacity: busy ? 0.5 : 1 }}
@@ -308,6 +503,14 @@ export default function FriendsPage() {
                   <ProfileRow key={p.uid} profile={p} sub={`Lv.${p.level} · 도감 ${p.speciesCount}종`}>
                     <button style={smallBtn('primary')} disabled={busy} onClick={() => handleAccept(p)}>수락</button>
                     <button style={smallBtn('ghost')} disabled={busy} onClick={() => handleRemove(p, 'decline')}>거절</button>
+                    <button
+                      style={moreBtn}
+                      disabled={busy}
+                      aria-label="더보기"
+                      onClick={() => { playSFX('click'); setMenu({ profile: p, kind: 'incoming' }); }}
+                    >
+                      ⋯
+                    </button>
                   </ProfileRow>
                 ))}
               </div>
@@ -337,10 +540,10 @@ export default function FriendsPage() {
                   {overview.visitedToday.includes(p.uid) ? '다시 보기' : '놀러 가기'}
                 </button>
                 <button
-                  style={{ ...smallBtn('ghost'), border: 'none', color: 'var(--color-text-secondary)', fontSize: 18, padding: '4px 8px' }}
+                  style={moreBtn}
                   disabled={busy}
-                  aria-label="친구 삭제"
-                  onClick={() => handleRemove(p, 'unfriend')}
+                  aria-label="더보기"
+                  onClick={() => { playSFX('click'); setMenu({ profile: p, kind: 'friend' }); }}
                 >
                   ⋯
                 </button>
@@ -361,7 +564,46 @@ export default function FriendsPage() {
               </div>
             </>
           )}
+
+          {/* 차단한 사용자 */}
+          {overview.blocked.length > 0 && (
+            <>
+              <Section title={`차단한 사용자 ${overview.blocked.length}`} />
+              <div style={listBox}>
+                {overview.blocked.map(b => (
+                  <ProfileRow key={b.uid} profile={b} sub="서로 친구 요청을 보낼 수 없어요">
+                    <button style={smallBtn('ghost')} disabled={busy} onClick={() => handleUnblock(b)}>차단 해제</button>
+                  </ProfileRow>
+                ))}
+              </div>
+            </>
+          )}
         </>
+      )}
+
+      {menu && (
+        <ActionSheet
+          title={menu.profile.displayName}
+          onClose={() => setMenu(null)}
+          options={[
+            ...(menu.kind === 'friend'
+              ? [{ label: '친구 삭제', onSelect: () => { setMenu(null); handleRemove(menu.profile, 'unfriend'); } }]
+              : []),
+            { label: '차단', danger: true, onSelect: () => { setMenu(null); handleBlock(menu.profile); } },
+            { label: '신고', danger: true, onSelect: () => { setMenu(null); setReportTarget(menu.profile); } },
+          ]}
+        />
+      )}
+
+      {reportTarget && (
+        <ActionSheet
+          title={`${reportTarget.displayName}님을 신고하는 이유`}
+          onClose={() => setReportTarget(null)}
+          options={REPORT_REASONS.map(r => ({
+            label: r.label,
+            onSelect: () => { setReportTarget(null); handleBlock(reportTarget, r.id); },
+          }))}
+        />
       )}
 
       {toast && (

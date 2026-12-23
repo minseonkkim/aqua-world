@@ -3,7 +3,7 @@ import { persist } from 'zustand/middleware';
 import { playSFX } from '@/services/audio';
 import { useUserStore } from './useUserStore';
 
-export type NotificationType = 'growth' | 'hatch' | 'daily' | 'reengage' | 'visit';
+export type NotificationType = 'growth' | 'hatch' | 'daily' | 'reengage' | 'visit' | 'invite';
 
 export interface AppNotification {
   id: string; // 고유 + 중복 방지 키
